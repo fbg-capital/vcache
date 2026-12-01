@@ -17,6 +17,7 @@
 #   el10      in the el10 image with the el10 tree mounted at /opt/infra
 #   ubuntu24  in host_setup's fbg-dev:ubuntu2404 image with the ubuntu24 tree mounted at /opt/infra
 #   amzn2023  in host_setup's fbg-dev:al2023 image with the amzn2023 tree mounted at /opt/infra
+#   al2027    in host_setup's fbg-dev:al2027 image with the al2027 tree mounted at /opt/infra
 #   dc-build  in the dc container's image (CentOS 7) with its devtoolset-11 gcc, as devtools built it for that container
 #
 # Each tree and devtoolset-11 ship libstdc++.a; a compiler without one makes vcache's Makefile link the C++ runtime
@@ -33,9 +34,9 @@
 #   ANVIL                  the anvil binary (default: anvil on PATH)
 #   VCACHE_BUILD_LIMITED   the build wrapper (default ~/bin/build-limited)
 #   VCACHE_<TAG>_IMAGE     the image of EL10 (default sun_container:el10), UBUNTU24 (localhost/fbg-dev:ubuntu2404),
-#                          AMZN2023 (localhost/fbg-dev:al2023) or DC_BUILD (localhost/dc:build); <name>@sha256:<digest>
+#                          AMZN2023 (localhost/fbg-dev:al2023), AL2027 (localhost/fbg-dev:al2027) or DC_BUILD (localhost/dc:build); <name>@sha256:<digest>
 #                          pins one, matched against the image's digest and its repo digests
-#   VCACHE_<TAG>_INFRA     the toolchain tree of FEDORA44, EL10, UBUNTU24 or AMZN2023 (default /opt/infra.<tag>)
+#   VCACHE_<TAG>_INFRA     the toolchain tree of FEDORA44, EL10, UBUNTU24, AMZN2023 or AL2027 (default /opt/infra.<tag>)
 #   VCACHE_PUBLISH_ROOT    where the work directory is made (default /build/$USER/cache/vcache-build)
 #   VCACHE_OS_RELEASE      the os-release file naming this host (default /etc/os-release)
 set -euo pipefail
@@ -48,16 +49,18 @@ os_release=${VCACHE_OS_RELEASE:-/etc/os-release}
 # vcache's -O3 LTO Boost.Spirit units take several GB each; build-limited's MAKEFLAGS is sized for the whole slice.
 build_jobs=8
 branch=fbg
-targets=(fedora44 el10 ubuntu24 amzn2023 dc-build)
+targets=(fedora44 el10 ubuntu24 amzn2023 al2027 dc-build)
 # The OS each target is built and run on, as anvil's tag rule names it; dc-build is the dc container's CentOS 7.
-declare -A target_os=([fedora44]=fedora44 [el10]=el10 [ubuntu24]=ubuntu24 [amzn2023]=amzn2023 [dc-build]=centos7)
+declare -A target_os=([fedora44]=fedora44 [el10]=el10 [ubuntu24]=ubuntu24 [amzn2023]=amzn2023 [al2027]=al2027
+  [dc-build]=centos7)
 # The glibc each of those OS releases ships, which the build's compiler must link against; a release keeps its glibc
 # version (fixes are backported), so any other means the toolchain is not that OS's.
-declare -A target_glibc=([fedora44]=2.43 [el10]=2.39 [ubuntu24]=2.39 [amzn2023]=2.34 [dc-build]=2.17)
+declare -A target_glibc=([fedora44]=2.43 [el10]=2.39 [ubuntu24]=2.39 [amzn2023]=2.34 [al2027]=2.44 [dc-build]=2.17)
 declare -A target_image=(
   [el10]=${VCACHE_EL10_IMAGE:-sun_container:el10}
   [ubuntu24]=${VCACHE_UBUNTU24_IMAGE:-localhost/fbg-dev:ubuntu2404}
   [amzn2023]=${VCACHE_AMZN2023_IMAGE:-localhost/fbg-dev:al2023}
+  [al2027]=${VCACHE_AL2027_IMAGE:-localhost/fbg-dev:al2027}
   [dc-build]=${VCACHE_DC_BUILD_IMAGE:-localhost/dc:build}
 )
 declare -A target_infra=(
@@ -65,6 +68,7 @@ declare -A target_infra=(
   [el10]=${VCACHE_EL10_INFRA:-/opt/infra.el10}
   [ubuntu24]=${VCACHE_UBUNTU24_INFRA:-/opt/infra.ubuntu24}
   [amzn2023]=${VCACHE_AMZN2023_INFRA:-/opt/infra.amzn2023}
+  [al2027]=${VCACHE_AL2027_INFRA:-/opt/infra.al2027}
 )
 # The image's system gcc 4.8 lacks C++20.
 dc_build_enable=/opt/rh/devtoolset-11/enable
@@ -120,13 +124,16 @@ check() {
   ((is_dry_run)) || "$@"
 }
 
-# The host's OS tag by anvil's rule (devtools scripts/infra-os-tag.sh): el<N> from PLATFORM_ID, else <ID><major>.
+# The host's OS tag by anvil's rule (devtools scripts/infra-os-tag.sh): el<N> from PLATFORM_ID, al<N> for Amazon Linux
+# 2027 and later, else <ID><major>.
 getHostTag() (
   ID='' VERSION_ID='' PLATFORM_ID=''
   # shellcheck disable=SC1090
   source "$os_release"
   if [[ $PLATFORM_ID =~ ^platform:el([0-9]+)$ ]]; then
     printf 'el%s\n' "${BASH_REMATCH[1]}"
+  elif [[ $ID == amzn && ${VERSION_ID%%.*} =~ ^[0-9]+$ ]] && ((${VERSION_ID%%.*} >= 2027)); then
+    printf 'al%s\n' "${VERSION_ID%%.*}"
   else
     printf '%s%s\n' "$ID" "${VERSION_ID%%.*}"
   fi
@@ -276,7 +283,9 @@ glibc_probe='printf "#include <features.h>\n" | $CC -dM -E -x c - |
 os_probe='(. /etc/os-release
   case $PLATFORM_ID in
     platform:el[0-9]*) echo "el$(echo "$PLATFORM_ID" | sed s/^platform:el//)" ;;
-    *) echo "$ID$(echo "$VERSION_ID" | cut -d. -f1)" ;;
+    *)
+      major=$(echo "$VERSION_ID" | cut -d. -f1)
+      if [ "$ID" = amzn ] && [ "$major" -ge 2027 ] 2>/dev/null; then echo "al$major"; else echo "$ID$major"; fi ;;
   esac) >vcache-build-os'
 
 buildTarget() {

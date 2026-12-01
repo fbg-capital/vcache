@@ -68,7 +68,7 @@ makeTree() {
   printf '#!/usr/bin/env bash\necho "gcc-9 is not the newest gcc" >&2\nexit 99\n' >"$tree/bin/gcc-9"
   chmod +x "$tree"/bin/*
 }
-for tag in fedora44 el10 ubuntu24 amzn2023; do
+for tag in fedora44 el10 ubuntu24 amzn2023 al2027; do
   makeTree "$tag"
 done
 # dc-build's devtoolset-11: the stub podman runs this enable script in place of the image's.
@@ -81,6 +81,7 @@ mkdir -p "$WORK/os-releases"
 printf 'ID="almalinux"\nVERSION_ID="10.2"\nPLATFORM_ID="platform:el10"\n' >"$WORK/os-releases/el10"
 printf 'ID=ubuntu\nVERSION_ID="24.04"\nID_LIKE=debian\n' >"$WORK/os-releases/ubuntu24"
 printf 'ID="amzn"\nVERSION_ID="2023"\nPLATFORM_ID="platform:al2023"\n' >"$WORK/os-releases/amzn2023"
+printf 'ID="amzn"\nVERSION_ID="2027"\nPLATFORM_ID="platform:al2027"\n' >"$WORK/os-releases/al2027"
 printf 'NAME="CentOS Linux"\nID="centos"\nVERSION_ID="7"\n' >"$WORK/os-releases/centos7"
 
 # ---- stubs -----------------------------------------------------------------------------------------------------------
@@ -135,6 +136,7 @@ case $1 in
   stubid-*sun-container*) export STUB_IMAGE_GLIBC=2.39 os=el10 ;;
   stubid-*ubuntu2404) export STUB_IMAGE_GLIBC=2.39 os=ubuntu24 ;;
   stubid-*al2023) export STUB_IMAGE_GLIBC=2.34 os=amzn2023 ;;
+  stubid-*al2027) export STUB_IMAGE_GLIBC=2.44 os=al2027 ;;
   stubid-*dc-build) export STUB_IMAGE_GLIBC=2.17 os=centos7 ;;
   *) echo "stub podman: ran $1, not an inspected image id" >&2; exit 98 ;;
 esac
@@ -218,7 +220,7 @@ writeSource() {
   fi
 }
 anvilToml() {
-  printf '[artifact.vcache]\nmajor = %s\nos = ["fedora44", "el10", "ubuntu24", "amzn2023", "dc-build"]\n' "$1"
+  printf '[artifact.vcache]\nmajor = %s\nos = ["fedora44", "el10", "ubuntu24", "amzn2023", "al2027", "dc-build"]\n' "$1"
 }
 
 "$REAL_GIT" init -q --bare "$WORK/origin.git"
@@ -270,7 +272,7 @@ runPublish() {
     STUB_DEVTOOLSET_ENABLE=$WORK/devtoolset/enable STUB_OS_RELEASES=$WORK/os-releases \
     VCACHE_FEDORA44_INFRA=$WORK/infra.fedora44 \
     VCACHE_EL10_INFRA=$WORK/infra.el10 VCACHE_UBUNTU24_INFRA=$WORK/infra.ubuntu24 \
-    VCACHE_AMZN2023_INFRA=$WORK/infra.amzn2023 VCACHE_OS_RELEASE=$WORK/os-release VCACHE_PUBLISH_ROOT=$WORK/builds \
+    VCACHE_AMZN2023_INFRA=$WORK/infra.amzn2023 VCACHE_AL2027_INFRA=$WORK/infra.al2027 VCACHE_OS_RELEASE=$WORK/os-release VCACHE_PUBLISH_ROOT=$WORK/builds \
     "$WORK/repo/scripts/anvil-publish.sh" "$@" >"$WORK/$name.out" 2>&1
 }
 log() { cat "$WORK/logs/$1/$2"; }
@@ -283,12 +285,12 @@ check "one anvil call" "$(log tip anvil | wc -l)" 1
 check "a whole publish of origin's fbg tip, by full commit" "$(log tip anvil | sed 's/--dir [^ ]*/--dir D/')" \
   "publish vcache --dir D --commit $C3 --color never"
 snapshot=$WORK/logs/tip/publish-1
-check "the publish directory holds all five targets and anvil.toml" \
+check "the publish directory holds all six targets and anvil.toml" \
   "$(cd "$snapshot" && find . -type f -printf '%P %m\n' | LC_ALL=C sort | paste -sd,)" \
-  "amzn2023/vcache 555,amzn2023/vcache-fstrace.so 555,anvil.toml 644,dc-build/vcache 555,dc-build/vcache-fstrace.so 555,el10/vcache 555,el10/vcache-fstrace.so 555,fedora44/vcache 555,fedora44/vcache-fstrace.so 555,ubuntu24/vcache 555,ubuntu24/vcache-fstrace.so 555"
+  "al2027/vcache 555,al2027/vcache-fstrace.so 555,amzn2023/vcache 555,amzn2023/vcache-fstrace.so 555,anvil.toml 644,dc-build/vcache 555,dc-build/vcache-fstrace.so 555,el10/vcache 555,el10/vcache-fstrace.so 555,fedora44/vcache 555,fedora44/vcache-fstrace.so 555,ubuntu24/vcache 555,ubuntu24/vcache-fstrace.so 555"
 check "fedora44 is the archive's c3, built with the fedora44 tree's newest gcc" \
   "$("$snapshot/fedora44/vcache" --version)" "vcache 9.9.9 c3 fedora44"
-for tag in el10 ubuntu24 amzn2023; do
+for tag in el10 ubuntu24 amzn2023 al2027; do
   check "$tag is the archive's c3, built in its image with the $tag tree" \
     "$("$snapshot/$tag/vcache" --version)" "vcache 9.9.9 c3 $tag"
 done
@@ -297,32 +299,34 @@ check "dc-build is the archive's c3, built in its image with devtoolset-11" \
 check "anvil.toml is the commit's, not the working tree's" "$(cat "$snapshot/anvil.toml")" "$(anvilToml 1)"
 check "anvil runs outside the checkout" "$("$REAL_GIT" -C "$(cat "$snapshot.cwd")" rev-parse 2>/dev/null && echo git)" ""
 builds=$(log tip podman | grep -- 'fetch\.sh')
-check "four container builds" "$(wc -l <<<"$builds")" 4
-check "each container build joins build-limited's slice" "$(grep -c -- '--cgroup-parent=stub.slice' <<<"$builds")" 4
+check "five container builds" "$(wc -l <<<"$builds")" 5
+check "each container build joins build-limited's slice" "$(grep -c -- '--cgroup-parent=stub.slice' <<<"$builds")" 5
 has "el10 builds in its image with the el10 tree at /opt/infra" "$builds" \
   "-v $WORK/infra.el10:/opt/infra:ro .* stubid-sun-container-el10 bash"
 has "ubuntu24 builds in its image with the ubuntu24 tree at /opt/infra" "$builds" \
   "-v $WORK/infra.ubuntu24:/opt/infra:ro .* stubid-localhost-fbg-dev-ubuntu2404 bash"
 has "amzn2023 builds in its image with the amzn2023 tree at /opt/infra" "$builds" \
   "-v $WORK/infra.amzn2023:/opt/infra:ro .* stubid-localhost-fbg-dev-al2023 bash"
+has "al2027 builds in its image with the al2027 tree at /opt/infra" "$builds" \
+  "-v $WORK/infra.al2027:/opt/infra:ro .* stubid-localhost-fbg-dev-al2027 bash"
 has "dc-build builds in its image with devtoolset-11 and no tree" "$builds" \
   "/dc-build -e HOME=/tmp .* stubid-localhost-dc-build bash -c set -e; source /opt/rh/devtoolset-11/enable;"
-check "all five builds go through build-limited" "$(log tip build-limited | wc -l)" 5
+check "all six builds go through build-limited" "$(log tip build-limited | wc -l)" 6
 has "el10 is checked in the image with its tree and no library path" "$(log tip podman)" \
   "run --rm -v [^ ]*/out/el10:/v:ro -v $WORK/infra.el10:/opt/infra:ro stubid-sun-container-el10 /v/vcache --version"
-for spec in ubuntu24:localhost-fbg-dev-ubuntu2404 amzn2023:localhost-fbg-dev-al2023 dc-build:localhost-dc-build; do
+for spec in ubuntu24:localhost-fbg-dev-ubuntu2404 amzn2023:localhost-fbg-dev-al2023 al2027:localhost-fbg-dev-al2027 dc-build:localhost-dc-build; do
   has "${spec%%:*} is checked in its image, with no tree" "$(log tip podman)" \
     "run --rm -v [^ ]*/out/${spec%%:*}:/v:ro stubid-${spec#*:} /v/vcache --version"
 done
-check "git archives c3 once per target" "$(log tip git | grep -c " archive $C3$")" 5
+check "git archives c3 once per target" "$(log tip git | grep -c " archive $C3$")" 6
 hasNot "git never touches the working tree" "$(log tip git)" ' \(checkout\|switch\|stash\|reset\|restore\|clean\|worktree\)\( \|$\)'
 has "the build record names the image digest" "$(cat "$WORK/tip.out")" \
   'el10      sun_container:el10 = digest sha256:stubdigest, id stubid-sun-container-el10'
-for tag in fedora44 el10 ubuntu24 amzn2023 dc-build; do
+for tag in fedora44 el10 ubuntu24 amzn2023 al2027 dc-build; do
   has "the build record names $tag's compiler, binutils, cmake and glibc" "$(cat "$WORK/tip.out")" \
     "^  $tag *cc: .*; ld: .*; as: .*; cmake: .*; glibc [0-9]"
 done
-for spec in fedora44:fedora44:2.43 el10:el10:2.39 ubuntu24:ubuntu24:2.39 amzn2023:amzn2023:2.34 dc-build:centos7:2.17; do
+for spec in fedora44:fedora44:2.43 el10:el10:2.39 ubuntu24:ubuntu24:2.39 amzn2023:amzn2023:2.34 al2027:al2027:2.44 dc-build:centos7:2.17; do
   IFS=: read -r tag os glibc <<<"$spec"
   has "the build record names the OS $tag was built on, the glibc it linked against and the versions it needs" \
     "$(cat "$WORK/tip.out")" \
@@ -336,12 +340,13 @@ echo 'anvil-publish: --dry-run'
 runPublish dry --dry-run
 check "exits 0" "$?" 0
 has "prints the publish" "$(cat "$WORK/dry.out")" "anvil publish vcache --dir .* --commit $C3"
-check "lists five builds" "$(grep '^\[anvil-publish\] build [a-z0-9-]* \(natively\|in\) ' "$WORK/dry.out" |
+check "lists six builds" "$(grep '^\[anvil-publish\] build [a-z0-9-]* \(natively\|in\) ' "$WORK/dry.out" |
   sed 's/ with .*//')" \
   "[anvil-publish] build fedora44 natively
 [anvil-publish] build el10 in sun_container:el10
 [anvil-publish] build ubuntu24 in localhost/fbg-dev:ubuntu2404
 [anvil-publish] build amzn2023 in localhost/fbg-dev:al2023
+[anvil-publish] build al2027 in localhost/fbg-dev:al2027
 [anvil-publish] build dc-build in localhost/dc:build"
 check "calls no anvil" "$(log dry anvil | wc -l)" 0
 check "runs no container" "$(log dry podman | grep -c '^run')" 0
@@ -404,6 +409,7 @@ echo 'anvil-publish: a target built in another OS image'
 # el10 and ubuntu24 both ship glibc 2.39: only the image's os-release tells them apart.
 for spec in EL10:localhost/fbg-dev:ubuntu2404:el10:ubuntu24 UBUNTU24:sun_container:el10:ubuntu24:el10 \
   AMZN2023:localhost/fbg-dev:ubuntu2404:amzn2023:ubuntu24 UBUNTU24:localhost/fbg-dev:al2023:ubuntu24:amzn2023 \
+  AL2027:localhost/fbg-dev:al2023:al2027:amzn2023 AMZN2023:localhost/fbg-dev:al2027:amzn2023:al2027 \
   DC_BUILD:sun_container:el10:dc-build:el10; do
   IFS=: read -r name image_name image_tag tag built <<<"$spec"
   case_name=wrong-$tag-in-$built
@@ -428,7 +434,7 @@ echo "anvil-publish: a commit whose anvil.toml lists other targets"
 runPublish oldtoml --commit "$C1B"
 check "exits 1" "$?" 1
 has "says what it lists and what is built" "$(cat "$WORK/oldtoml.out")" \
-  "anvil.toml lists os = \[el10 fedora44\]; this script builds amzn2023 dc-build el10 fedora44 ubuntu24"
+  "anvil.toml lists os = \[el10 fedora44\]; this script builds al2027 amzn2023 dc-build el10 fedora44 ubuntu24"
 check "builds nothing" "$(log oldtoml build-limited | wc -l)" 0
 check "publishes nothing" "$(log oldtoml anvil | wc -l)" 0
 
