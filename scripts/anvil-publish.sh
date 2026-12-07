@@ -124,20 +124,10 @@ check() {
   ((is_dry_run)) || "$@"
 }
 
-# The host's OS tag by anvil's rule (devtools scripts/infra-os-tag.sh): el<N> from PLATFORM_ID, al<N> for Amazon Linux
-# 2027 and later, else <ID><major>.
-getHostTag() (
-  ID='' VERSION_ID='' PLATFORM_ID=''
-  # shellcheck disable=SC1090
-  source "$os_release"
-  if [[ $PLATFORM_ID =~ ^platform:el([0-9]+)$ ]]; then
-    printf 'el%s\n' "${BASH_REMATCH[1]}"
-  elif [[ $ID == amzn && ${VERSION_ID%%.*} =~ ^[0-9]+$ ]] && ((${VERSION_ID%%.*} >= 2027)); then
-    printf 'al%s\n' "${VERSION_ID%%.*}"
-  else
-    printf '%s%s\n' "$ID" "${VERSION_ID%%.*}"
-  fi
-)
+# The host's OS tag: os_rule (below) on $os_release.
+getHostTag() {
+  sh -c "${os_rule//\/etc\/os-release/$os_release}"
+}
 
 # Sets commit to the full name of --commit, or of origin's fbg tip, and refuses one that is not on origin/fbg.
 resolveCommit() {
@@ -277,16 +267,19 @@ glibc_probe='printf "#include <features.h>\n" | $CC -dM -E -x c - |
   awk '\''$2 == "__GLIBC__" { major = $3 } $2 == "__GLIBC_MINOR__" { minor = $3 } END { print major "." minor }'\'' \
   >vcache-build-glibc'
 
-# Writes the build environment's OS tag by anvil's rule (devtools scripts/infra-os-tag.sh) to vcache-build-os. Without
-# braced expansions: build-limited's systemd-run substitutes every ${...} in its arguments before bash sees them.
+# The OS tag of /etc/os-release by anvil's rule (devtools scripts/infra-os-tag.sh): el<N> from PLATFORM_ID, al<N> for
+# Amazon Linux 2027 and later, else <ID><major>. Plain sh, so every build image runs it; without braced expansions:
+# build-limited's systemd-run substitutes every ${...} in its arguments before bash sees them. getHostTag runs it on the
+# host, os_probe in each build, writing vcache-build-os.
 # shellcheck disable=SC2016 # runs in the build's environment
-os_probe='(. /etc/os-release
+os_rule='(. /etc/os-release
   case $PLATFORM_ID in
     platform:el[0-9]*) echo "el$(echo "$PLATFORM_ID" | sed s/^platform:el//)" ;;
     *)
       major=$(echo "$VERSION_ID" | cut -d. -f1)
       if [ "$ID" = amzn ] && [ "$major" -ge 2027 ] 2>/dev/null; then echo "al$major"; else echo "$ID$major"; fi ;;
-  esac) >vcache-build-os'
+  esac)'
+os_probe="$os_rule >vcache-build-os"
 
 buildTarget() {
   local tag=$1
