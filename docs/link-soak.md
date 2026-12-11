@@ -109,8 +109,10 @@ sha, build (1 or 2), exit status, elapsed seconds, the link-verification log the
 build named, and that log's links, verified, mismatch and not-stored counts,
 counted with the same patterns as the daily collector. A `-` means the build
 named no log (it failed before linking, or vcache was off). The second build of
-a commit should verify every link whose inputs carry no per-build stamp; the
-first verifies only links the previous commit left unchanged. A mismatch also
+a commit should verify every link whose inputs carry no per-build stamp. From
+sunbird 248eec22d (2026-12-11) that is every link: no shared library is stamped
+in a build tree (see "Unstamped libraries" below). The first build verifies
+only links the previous commit left unchanged. A mismatch also
 gets its own `MISMATCH: <sha> build <n>: ... in <log>` line in
 `link-soak-el10-builds.log` there, and the run exits non-zero.
 
@@ -246,8 +248,9 @@ directly comparable with the table above.
 
 The same evening, a controlled ordinary-hit comparison on sunbird 8f9e01b: four
 clean builds per platform (`off`, `off`, `on`, `on`), host and el10. Sunbird's
-post-link `buildinfo patch` rewrites `.note.buildinfo` and `.note.buildsig` in
-every output every build, so whole files never match; with those two sections
+post-link `buildinfo patch` then rewrote `.note.buildinfo` and `.note.buildsig`
+in every output every build (executables only from 2026-12-11; see below), so
+whole files never matched; with those two sections
 zeroed, all 11 link outputs were byte-identical across the four builds on both
 platforms, including the 3 that the `on` builds served from the cache. A host
 `run_tests.sh --audit` over a second `on` build with tests, in which 87 of 191
@@ -262,3 +265,17 @@ itself still defaults to `off`, so a build outside the limiter links fresh, and
 prodd's `deploy-sources.sh` exports `FBG_VCACHE_LINK=off` before every deploy
 build, so a shipped binary is always a fresh link. Any mismatch found later goes
 through the reset procedure above: the next soak starts a new epoch.
+
+## Unstamped libraries (2026-12-11)
+
+Sunbird 248eec22d moved its devtools floor to f378193, whose qbuild runs
+`buildinfo patch` in the executable link rule only. A shared library or module
+keeps its unstamped reserve in a build tree, and nothing re-stamps after a
+commit, so a link's inputs carry no per-build stamp, and a commit alone relinks
+nothing. An executable's whole file still differs from build to build.
+
+Measured on sunbird at that floor: two clean host builds with tests gave
+identical link inputs for 356 of 356 links, and vcache verified all 356 on the
+second build. 170 of them consume one or more of sunbird's four dev shared
+libraries. Before the change, 125 of 274 links differed between two such builds,
+each only in those four stamped libraries.
