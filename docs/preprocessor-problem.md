@@ -127,7 +127,8 @@ There is a second, subtler issue here. vcache compiles into a temporary
 directory so a failed build cannot leave a half-written object in place — which
 means gcc would name that temporary as the dependency rule's target. vcache
 passes an explicit `-MT` and rewrites the target on restore, since the output
-path is deliberately not part of the cache key.
+path is deliberately not part of the cache key. The caller's own `-MT` and `-MQ`
+targets are left out of the key too, and written into the rule on restore.
 
 ## Rust behaves identically
 

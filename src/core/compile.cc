@@ -39,7 +39,7 @@ namespace {
 
 // Bumped whenever the key derivation or blob layout changes, so old entries are
 // ignored rather than misinterpreted.
-constexpr std::string_view kCacheKeyVersion = "vcache-key-v8";
+constexpr std::string_view kCacheKeyVersion = "vcache-key-v9";
 constexpr std::string_view kPchIdentityVersion = "vcache-pch-identity-v1";
 
 // Runs the compiler unchanged and returns its exit code. The fallback path for
@@ -530,17 +530,19 @@ bool MaterializeHit(const storage::Blob& blob, const args::CompilerArgs& parsed,
     }
     RemapDepFile(&*dep, roots, MapDirection::kLocalize);
 
-    // The output path is deliberately not part of the cache key, so the stored
-    // entry names whichever object the original build produced. Point the rule
-    // at this build's object instead. Rules without prerequisites are the
-    // phony targets -MP emits and must be left alone.
-    if (!parsed.dep_target_explicit) {
+    // Neither the output path nor the -MT/-MQ targets are part of the cache
+    // key, so the stored entry names whichever targets the original build did.
+    // Point the rule at this build's instead. Rules without prerequisites are
+    // the phony targets -MP emits and must be left alone.
+    std::string depfile_text;
+    if (parsed.dep_target_explicit) {
+      depfile_text = RenderDepFileWithTargets(*dep, util::Join(parsed.dep_targets, " "));
+    } else {
       for (DepRule& rule : dep->rules) {
         if (!rule.prerequisites.empty()) rule.targets = {parsed.output};
       }
+      depfile_text = RenderDepFile(*dep);
     }
-
-    const std::string depfile_text = RenderDepFile(*dep);
     if (!util::WriteFileAtomic(parsed.depfile, depfile_text, /*durable=*/false)) {
       VCACHE_LOG("hit: failed to write dependency file " + parsed.depfile);
       return false;
@@ -1085,7 +1087,7 @@ namespace {
 
 // New kinds of entry, so neither changes an existing key: the manifest itself,
 // and the result key of a compile that could not be preprocessed.
-constexpr std::string_view kCxxManifestKeyVersion = "vcache-cxx-manifest-v9";
+constexpr std::string_view kCxxManifestKeyVersion = "vcache-cxx-manifest-v10";
 constexpr std::string_view kCxxDerivedKeyVersion = "vcache-cxx-derived-v1";
 
 // gcc writes a dependency file named by one of these from the preprocessor.
@@ -1317,11 +1319,6 @@ std::vector<std::string> SystemIncludeDirs(const args::CompilerArgs& parsed,
   for (size_t i = 0; i < parsed.key_args.size(); ++i) {
     const std::string& arg = parsed.key_args[i];
     if (util::StartsWith(arg, "--vcache-") || arg == "-MP") continue;
-    if (arg == "-MT" || arg == "-MQ") {
-      ++i;
-      continue;
-    }
-    if (util::StartsWith(arg, "-MT") || util::StartsWith(arg, "-MQ")) continue;
     cmd.push_back(arg);
   }
   cmd.insert(cmd.end(), {"-x", NativeProbeLanguage(parsed.language), "-E", "-v", "/dev/null"});

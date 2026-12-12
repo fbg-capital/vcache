@@ -87,6 +87,12 @@ struct CompilerArgs {
   // to a temporary path that must not end up in the .d file.
   bool dep_target_explicit = false;
 
+  // The targets -MT and -MQ name, in command-line order and spelled as the
+  // depfile spells them: -MT's as given, which is Makefile text already, and
+  // -MQ's quoted for make. Not in the key; a hit writes them into the
+  // depfile's rule in place of the stored entry's.
+  std::vector<std::string> dep_targets;
+
   // Non-empty when split DWARF is in effect: the name the object records for
   // its .dwo, which is -o as typed with the extension replaced. Prefix maps do
   // not rewrite it, so it goes into the key as typed: a relative -o still

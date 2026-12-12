@@ -466,6 +466,75 @@ check "a later -MD compile writes its depfile" \
 check "a plain compile still hits the entry stored with a depfile" "$(hits)" "2"
 
 # --------------------------------------------------------------------------
+section "3c. the -MT/-MQ targets are not part of the key"
+
+# CMake passes -MT <object> on every compile, so a source built into several
+# targets differs only there. Each compile shares the entry and its depfile
+# names its own targets, spelled as the compiler itself would spell them.
+mkdir -p "$WORK/mt-share/inc"
+printf '#pragma once\nint mt_base(void);\n' > "$WORK/mt-share/inc/mt.h"
+printf '#include "mt.h"\nint mt_base(void) { return 5; }\n' > "$WORK/mt-share/mt.c"
+mt_compile() {  # $1 compiler, $2 manifest mode, $3 depfile, then dependency flags
+  local compiler=$1 manifest=$2 depfile=$3; shift 3
+  ( cd "$WORK/mt-share" && VCACHE_ROOTS="$WORK/mt-share=proj" VCACHE_CXX_MANIFEST=$manifest \
+      "$VCACHE" "$compiler" -O2 -I inc -c mt.c -o "${depfile%.d}.o" -MD -MF "$depfile" "$@" ) \
+    2>/dev/null
+}
+# The main rule's targets: the first line up to the colon that ends them.
+mt_targets() { head -1 "$WORK/mt-share/$1" | sed 's/:\( .*\)\{0,1\}$//'; }
+# What the compiler writes itself for the same dependency flags.
+mt_direct_targets() {  # $1 compiler, then dependency flags
+  local compiler=$1; shift
+  ( cd "$WORK/mt-share" && "$compiler" -O2 -I inc -c mt.c -o direct.o -MD -MF direct.d "$@" ) \
+    2>/dev/null
+  mt_targets direct.d
+}
+mt_compilers=(gcc)
+command -v clang >/dev/null 2>&1 && mt_compilers+=(clang)
+for mt_cc in "${mt_compilers[@]}"; do
+  for mt_manifest in 0 1; do
+    mt_mode="$mt_cc, manifest mode $mt_manifest"
+    reset_cache
+    mt_compile "$mt_cc" "$mt_manifest" one.d -MT one/mt.o
+    check "$mt_mode: the first compile misses" "$(misses)" "1"
+    mt_compile "$mt_cc" "$mt_manifest" two.d -MT two/mt.o
+    check "$mt_mode: a compile differing only in -MT hits" "$(hits)" "1"
+    if [[ "$mt_manifest" == 1 ]]; then
+      check "$mt_mode: through the manifest" "$(stat_of 'manifest hits')" "1"
+    fi
+    check "$mt_mode: its depfile names its own target" "$(mt_targets two.d)" "two/mt.o"
+    check "$mt_mode: and the objects are byte-identical" \
+      "$(cmp -s "$WORK/mt-share/one.o" "$WORK/mt-share/two.o" && echo same)" "same"
+
+    mt_compile "$mt_cc" "$mt_manifest" quoted.d -MQ '$(OUT)/a b#.o' -MQ 'c\ d.o'
+    check "$mt_mode: -MQ targets hit" "$(hits)" "2"
+    check "$mt_mode: and are quoted for make" "$(mt_targets quoted.d)" \
+      '$$(OUT)/a\ b\#.o c\\\ d.o'
+    check "$mt_mode: as the compiler quotes them" "$(mt_targets quoted.d)" \
+      "$(mt_direct_targets "$mt_cc" -MQ '$(OUT)/a b#.o' -MQ 'c\ d.o')"
+
+    mt_compile "$mt_cc" "$mt_manifest" several.d -MT first.o -MT 'second.o $(THIRD)'
+    check "$mt_mode: several -MT targets hit" "$(hits)" "3"
+    check "$mt_mode: and are written in order, as given" "$(mt_targets several.d)" \
+      'first.o second.o $(THIRD)'
+    check "$mt_mode: as the compiler writes them" "$(mt_targets several.d)" \
+      "$(mt_direct_targets "$mt_cc" -MT first.o -MT 'second.o $(THIRD)')"
+
+    mt_compile "$mt_cc" "$mt_manifest" plain.d
+    check "$mt_mode: a compile with no -MT shares the entry too" "$(hits)" "4"
+    check "$mt_mode: and its depfile names its object" "$(mt_targets plain.d)" "plain.o"
+
+    mt_compile "$mt_cc" "$mt_manifest" mp1.d -MP -MT mp1.o
+    check "$mt_mode: -MP is keyed, since it adds rules" "$(misses)" "2"
+    mt_compile "$mt_cc" "$mt_manifest" mp2.d -MP -MT mp2.o
+    check "$mt_mode: -MP compiles differing only in -MT hit" "$(hits)" "5"
+    check "$mt_mode: the main rule names this target" "$(mt_targets mp2.d)" "mp2.o"
+    check "$mt_mode: and the -MP phony rule keeps the header" \
+      "$(grep -c '^inc/mt\.h:$' "$WORK/mt-share/mp2.d")" "1"
+  done
+done
+
+# --------------------------------------------------------------------------
 section "4. correctness: different code must not share an entry"
 
 reset_cache

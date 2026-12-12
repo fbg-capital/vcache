@@ -230,6 +230,38 @@ void RewritePreprocessorDepOptions(std::vector<std::string>* argv) {
   argv->swap(out);
 }
 
+// -MQ's quoting, which gcc and clang share. make reads `$` as a variable
+// reference, `#` as a comment and a blank as a separator; a backslash escapes
+// only a blank, so only the backslashes before a blank are doubled.
+std::string QuoteMakeTarget(std::string_view target) {
+  std::string out;
+  out.reserve(target.size() + 8);
+  size_t backslashes = 0;
+  for (char c : target) {
+    switch (c) {
+      case '\\':
+        ++backslashes;
+        out.push_back(c);
+        continue;
+      case ' ':
+      case '\t':
+        out.append(backslashes + 1, '\\');
+        break;
+      case '$':
+        out.push_back('$');
+        break;
+      case '#':
+        out.push_back('\\');
+        break;
+      default:
+        break;
+    }
+    backslashes = 0;
+    out.push_back(c);
+  }
+  return out;
+}
+
 std::string Extension(const std::string& path) {
   const std::string base = util::BaseName(path);
   size_t dot = base.find_last_of('.');
@@ -430,7 +462,6 @@ CompilerArgs Parse(const std::vector<std::string>& raw_argv) {
 
   std::vector<std::string> sources;
   std::string explicit_x;
-  std::string dep_target_flagged;
   bool saw_dep_output_flag = false;   // -MD/-MMD: depfile is a side output
   bool saw_dep_only_flag = false;     // -M/-MM: dependencies replace compilation
   bool split_dwarf = false;
@@ -477,21 +508,20 @@ CompilerArgs Parse(const std::vector<std::string>& raw_argv) {
       } else if (StartsWith(arg, "-MF") && arg.size() > 3) {
         result.depfile = arg.substr(3);
         result.depfile_from_flag = true;
-      } else if (arg == "-MT" || arg == "-MQ") {
-        result.dep_target_explicit = true;
-        if (i + 1 < result.argv.size()) {
-          // The target name goes into the depfile verbatim, so it is part of
-          // what gets cached and must be in the key.
-          dep_target_flagged = result.argv[++i];
-          result.dep_args.push_back(arg);
-          result.dep_args.push_back(dep_target_flagged);
-          result.key_args.push_back(arg);
-          result.key_args.push_back(dep_target_flagged);
-        }
       } else if (StartsWith(arg, "-MT") || StartsWith(arg, "-MQ")) {
+        // Left out of the key: the target reaches the depfile and nothing else,
+        // and CMake gives every target that builds a source its own -MT, which
+        // would compile that source once per target. A hit writes this
+        // compile's targets into the depfile it replays.
         result.dep_target_explicit = true;
-        result.dep_args.push_back(arg);
-        result.key_args.push_back(arg);
+        const bool joined = arg.size() > 3;
+        if (joined || i + 1 < result.argv.size()) {
+          std::string target = joined ? arg.substr(3) : result.argv[++i];
+          result.dep_args.push_back(arg);
+          if (!joined) result.dep_args.push_back(target);
+          result.dep_targets.push_back(StartsWith(arg, "-MQ") ? QuoteMakeTarget(target)
+                                                              : std::move(target));
+        }
       } else if (arg == "-MG") {
         // -MG lets a dependency name a header that does not exist yet, which a
         // manifest of file hashes cannot verify: the missing file reads the

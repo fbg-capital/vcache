@@ -948,6 +948,14 @@ only where that value is the same, unless the variable is named in
   identical input — exactly the failure vcache exists to fix. A consequence
   worth knowing: adding an unused `-DFOO` still hits.
 - `-o`. The output location does not change the object's contents.
+- The dependency file's path (`-MF`) and its rule's targets (`-MT`, `-MQ`).
+  CMake passes `-MT <object>` on every compile, so a source built into several
+  targets differs only there; it now compiles once. A hit writes this compile's
+  targets into the restored depfile: the `-MT` and `-MQ` values in command-line
+  order, `-MQ`'s quoted for make, or the `-o` path when neither is given. gcc
+  orders mixed `-MT` and `-MQ` targets its own way and drops a leading `./`;
+  make and ninja read either spelling alike. `-MP`, which adds rules, stays in
+  the key.
 - Local root paths. Only the canonical targets participate.
 
 ### Data pulled in behind the preprocessor's back
@@ -1121,7 +1129,8 @@ for that speed: see "The limitation worth knowing" below before turning it on.
 The manifest key covers what is known before the preprocessor runs: the
 compiler and the resolved native target, the roots, the working directory, the
 source's canonical path and its spelling on the command line, the source's
-contents, the whole command line except the output and depfile paths (`-I`,
+contents, the whole command line except the output and depfile paths and the
+`-MT`/`-MQ` targets (`-I`,
 `-D` and `-include` included; the paths in include-path flags are
 canonicalised, while `-D` values and `-B` are kept as written), the files named
 by keyed flags, `hash_env_vars`, `CPATH` and its siblings, the variables the

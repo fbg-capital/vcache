@@ -18,6 +18,7 @@
 
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace vcache::core {
@@ -45,6 +46,13 @@ std::optional<DepFile> ParseDepFile(const std::string& text);
 // Renders back to Makefile syntax, re-escaping as gcc does, one line per rule,
 // followed by any env-dep lines exactly as rustc wrote them.
 std::string RenderDepFile(const DepFile& dep);
+
+// As RenderDepFile, but each rule with prerequisites names `rule_targets` as its
+// targets, written as given: it is Makefile text already, as -MT takes it, so
+// escaping it again would turn `$(OBJDIR)` into `$$(OBJDIR)`. The rules
+// without prerequisites are the phony targets -MP emits, one per header, and
+// keep their own.
+std::string RenderDepFileWithTargets(const DepFile& dep, std::string_view rule_targets);
 
 // Rewrites every target and prerequisite through the root mapping, plus the
 // values of the env deps named in `path_env_vars`. Other env-dep values are left
