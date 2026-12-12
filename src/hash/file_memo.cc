@@ -150,8 +150,14 @@ class DigestTable {
       const TableSlot& slot = Slot(key, probe);
       if (__atomic_load_n(&slot.state, __ATOMIC_ACQUIRE) != kCommitted) continue;
       if (slot.identity != identity) continue;
-      const std::string_view digest(slot.digest, kDigestHexLen);
-      if (IsDigest(digest) && ChecksumMatches(slot)) return std::string(digest);
+      // Store can replace a committed slot while this reads it. The checksum
+      // is verified on one copy, and that copy's digest is the answer: a copy
+      // torn between two payloads fails its checksum and reads as a miss.
+      TableSlot copy;
+      std::memcpy(&copy, &slot, sizeof(copy));
+      if (copy.identity != identity) continue;
+      const std::string_view digest(copy.digest, kDigestHexLen);
+      if (IsDigest(digest) && ChecksumMatches(copy)) return std::string(digest);
     }
 #endif
     return std::nullopt;
@@ -166,19 +172,38 @@ class DigestTable {
       uint32_t expected = kEmpty;
       if (!__atomic_compare_exchange_n(&slot.state, &expected, kWriting, false,
                                        __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) continue;
-      slot.identity = identity;
-      std::memcpy(slot.digest, digest.data(), kDigestHexLen);
-      const std::string checksum = Checksum(slot);
-      std::memcpy(slot.checksum, checksum.data(), kDigestHexLen);
-      // Slots are never reused: readers cannot race a payload rewrite or an ABA cycle.
-      __atomic_store_n(&slot.state, kCommitted, __ATOMIC_RELEASE);
+      Publish(&slot, identity, digest);
       return true;
     }
-#endif
+    // A full window replaces one committed slot, chosen by the key so that keys
+    // sharing a window spread their replacements. Without it, identities that
+    // die fill the table for good: a regenerated header, or every header under
+    // a container's overlay, whose device number changes with each mount. Each
+    // later lookup then falls back to a memo file.
+    TableSlot& victim = Slot(key, key.bytes[4] % kProbeCount);
+    uint32_t expected = kCommitted;
+    if (!__atomic_compare_exchange_n(&victim.state, &expected, kWriting, false,
+                                     __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+      return false;
+    }
+    Publish(&victim, identity, digest);
+    return true;
+#else
     return false;
+#endif
   }
 
  private:
+  // `slot` is in the writing state, claimed by this process.
+  static void Publish(file_memo::TableSlot* slot, const FileIdentity& identity,
+                      const std::string& digest) {
+    slot->identity = identity;
+    std::memcpy(slot->digest, digest.data(), kDigestHexLen);
+    const std::string checksum = Checksum(*slot);
+    std::memcpy(slot->checksum, checksum.data(), kDigestHexLen);
+    __atomic_store_n(&slot->state, file_memo::kCommitted, __ATOMIC_RELEASE);
+  }
+
   // The identity and the digest are adjacent in a slot (file_memo_table.h
   // asserts it), so one buffer covers both.
   static std::string_view ChecksummedBytes(const file_memo::TableSlot& slot) {

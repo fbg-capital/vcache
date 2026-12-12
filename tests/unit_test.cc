@@ -6890,6 +6890,39 @@ void TestFileDigestTable() {
     CheckEq(lookup(directory), original, damage + " table safely rehashes");
     CheckEq(lookup(directory), original, damage + " table fallback remains usable");
   }
+  {
+    // Every slot committed to an identity that no longer exists, as overlay
+    // remounts and regenerated headers leave them: a new identity replaces one
+    // instead of falling back to a memo file on every lookup from then on.
+    std::string full_bytes = bytes;
+    for (size_t index = 0; index < kSlotCount; ++index) {
+      TableSlot dead {};
+      dead.state = kCommitted;
+      dead.identity.device = 0xdead;
+      dead.identity.inode = index + 1;
+      std::memcpy(dead.digest, planted.data(), kDigestHexLen);
+      const std::string dead_checksum = checksum(dead);
+      std::memcpy(dead.checksum, dead_checksum.data(), kDigestHexLen);
+      std::memcpy(full_bytes.data() + kHeaderBytes + index * sizeof(dead), &dead, sizeof(dead));
+    }
+    const std::string directory = *scratch + "/committed-full";
+    util::WriteFileAtomic(directory + "/" + kTableName, full_bytes);
+    CheckEq(lookup(directory), original, "a table full of dead identities still answers");
+    const std::string table_now = util::ReadFile(directory + "/" + kTableName).value_or("");
+    struct stat input_now {};
+    ::stat(input.c_str(), &input_now);
+    bool replaced = false;
+    for (size_t index = 0; index < kSlotCount && table_now.size() == kTableBytes; ++index) {
+      TableSlot entry {};
+      std::memcpy(&entry, table_now.data() + kHeaderBytes + index * sizeof(entry), sizeof(entry));
+      replaced |= entry.state == kCommitted && entry.identity.inode == input_now.st_ino &&
+                  std::string_view(entry.digest, kDigestHexLen) == original;
+    }
+    Check(replaced, "a full probe window replaces a slot with the new identity");
+    CheckEq(std::to_string(util::ListFilesRecursive(directory).size()), "1",
+            "and writes no memo file beside the table");
+    CheckEq(lookup(directory), original, "the replacing entry answers the next lookup");
+  }
 
   CheckEq(hash::HashFileMemoizedAt(input, memo_dir, slot.identity.ctime_ns).value_or(""), original,
           "unsettled identity cannot use even a previously published entry");

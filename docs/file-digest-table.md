@@ -23,12 +23,29 @@ probe at most 32 adjacent slots, wrapping at the fixed capacity.
 
 A writer claims an empty slot (state 0) using a lock-free, process-shared atomic
 compare/exchange to writing (state 1). It writes identity, digest and checksum,
-then publishes committed (state 2) with release ordering. Readers acquire the
-state, require the complete identity, and verify digest spelling and checksum.
-Payloads never change after publication. There is no seqlock payload race, slot
-reuse, resize, eviction lock or process-local mutex inherited by a fork. A crashed
-writer consumes one slot; it cannot publish a partial entry. Competing fills may
-create duplicate entries, which cost capacity but return the same digest.
+then publishes committed (state 2) with release ordering. When all 32 slots of
+the window are taken, it claims one committed slot instead (committed to
+writing), at the window position the key's fifth byte names, and publishes over
+it the same way. Readers acquire the state, require the complete identity, copy
+the slot, and verify digest spelling and checksum on that copy; the copy's
+digest is the answer. A copy torn by a concurrent replacement fails its
+checksum and reads as a miss: every published triple of identity, digest and
+checksum is true, and a torn mix matches its checksum only by a hash collision.
+A binary from before replacement reads the slot in place, so a replacement
+racing that read can hand it a torn digest; no recorded state or key holds that
+digest, so it costs a miss, never a wrong hit.
+There is no resize, eviction lock or process-local mutex inherited by a fork. A
+crashed writer leaves its slot in writing for good; it cannot publish a partial
+entry, and replacement never takes a slot in writing. Competing fills may create
+duplicate entries, which cost capacity but return the same digest.
+
+Replacement keeps dead identities from filling the table. A regenerated header
+gets a new inode and timestamps, and every header under a container's overlay
+gets a new device number with each mount: a dc store, one container per build,
+held eight or nine device numbers for one set of system headers after a few
+builds. The full table then sent every later lookup to a memo file: about 4,400
+more system calls for dc's `Price.cpp` manifest hit (1,094 headers), and a memo
+file written per header whenever an identity was new.
 
 The creator uses exclusive creation, allocates the full file with `posix_fallocate`,
 then writes the header. Other processes accept only the exact size and header.
@@ -47,8 +64,9 @@ publication synchronization resides in shared memory.
 The mapped path is enabled only on Linux ext-family, XFS, Btrfs and tmpfs storage
 with lock-free 32-bit atomics and successful allocation/mapping. Other filesystems
 (including network filesystems and overlayfs), platforms, permission errors,
-unknown versions, truncated tables, exhausted probe windows and failed mappings
-use existing individual memo files or hash the input again. Existing memo files
+unknown versions, truncated tables and failed mappings
+use existing individual memo files or hash the input again. A window whose slots
+are all in writing does too. Existing memo files
 can populate a table and remain readable by old binaries. No production store
 cleanup is needed for upgrade or rollback.
 
@@ -66,8 +84,8 @@ Normal `--trim` removes old table names using the existing 30-day memo policy.
 Live mappings continue to reference their original inode until their owning
 thread exits or switches stores. New callers create another table. `--clear`
 has the same mapping lifetime; retained digests remain safe because the complete
-file identity and settling rules still apply. A full table falls back until it is
-trimmed; memory and lookup work remain bounded.
+file identity and settling rules still apply. A full table replaces entries;
+memory and lookup work remain bounded.
 
 ## Key compatibility
 
