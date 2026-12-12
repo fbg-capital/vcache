@@ -6628,6 +6628,24 @@ void TestFileDigestMemo() {
   CheckEq(hash::HashFileMemoizedAt(rlib, memo_dir, settled_now_ns()).value_or(""),
           real_digest, "a memoised digest equals HashFile");
   Check(memo_files().size() == 1, "a settled file gets one memo");
+#if defined(__linux__)
+  {
+    // Memos and table slots written by earlier releases stay reachable.
+    struct stat rlib_stat {};
+    ::stat(rlib.c_str(), &rlib_stat);
+    hash::Hasher key;
+    key.UpdateDelimited("file-digest-memo-v1");
+    key.UpdateU64(rlib_stat.st_dev);
+    key.UpdateU64(rlib_stat.st_ino);
+    key.UpdateU64(rlib_stat.st_size);
+    key.UpdateU64(static_cast<uint64_t>(rlib_stat.st_mtim.tv_sec * 1'000'000'000LL +
+                                        rlib_stat.st_mtim.tv_nsec));
+    key.UpdateU64(static_cast<uint64_t>(rlib_stat.st_ctim.tv_sec * 1'000'000'000LL +
+                                        rlib_stat.st_ctim.tv_nsec));
+    CheckEq(memo_files().empty() ? "" : util::BaseName(memo_files().front().path), key.Hex(),
+            "a memo is named by the digest of the delimited tag and the five identity fields");
+  }
+#endif
 
   const std::string planted(hash::kDigestHexLen, 'a');
   overwrite_memos(planted);
@@ -6706,6 +6724,24 @@ void TestFileDigestTable() {
   }
   Check(slot_offset != 0, "a complete entry is published");
   if (!slot_offset) return;
+  {
+    // An empty table places the entry at its first probe: the bucket earlier
+    // releases derived from the first eight hex digits of the memo key.
+    struct stat input_stat {};
+    ::stat(input.c_str(), &input_stat);
+    hash::Hasher key;
+    key.UpdateDelimited("file-digest-memo-v1");
+    key.UpdateU64(input_stat.st_dev);
+    key.UpdateU64(input_stat.st_ino);
+    key.UpdateU64(input_stat.st_size);
+    key.UpdateU64(static_cast<uint64_t>(input_stat.st_mtim.tv_sec * 1'000'000'000LL +
+                                        input_stat.st_mtim.tv_nsec));
+    key.UpdateU64(static_cast<uint64_t>(input_stat.st_ctim.tv_sec * 1'000'000'000LL +
+                                        input_stat.st_ctim.tv_nsec));
+    const size_t bucket = std::stoul(key.Hex().substr(0, 8), nullptr, 16) % kSlotCount;
+    CheckEq(std::to_string((slot_offset - kHeaderBytes) / sizeof(TableSlot)),
+            std::to_string(bucket), "a table entry sits in the bucket its key's hex prefix names");
+  }
   TableSlot slot {};
   std::memcpy(&slot, bytes.data() + slot_offset, sizeof(slot));
   const std::string planted(kDigestHexLen, 'a');

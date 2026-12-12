@@ -72,6 +72,14 @@ std::string HashString(std::string_view data) {
   return h.Hex();
 }
 
+void HashBytes(std::string_view data, unsigned char (&out)[kDigestLen]) {
+  static_assert(kDigestLen == BLAKE3_OUT_LEN);
+  blake3_hasher state;
+  blake3_hasher_init(&state);
+  blake3_hasher_update(&state, data.data(), data.size());
+  blake3_hasher_finalize(&state, out, kDigestLen);
+}
+
 std::optional<std::string> HashFile(const std::string& path) {
   Hasher h;
   if (!h.UpdateFile(path)) return std::nullopt;

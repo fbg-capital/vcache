@@ -15,10 +15,12 @@
 #include <cstring>
 #include <ctime>
 #include <memory>
+#include <string_view>
 
 #include "hash/file_memo_table.h"
 #include "hash/hasher.h"
 #include "util/fs.h"
+#include "util/str.h"
 
 namespace vcache::hash {
 namespace {
@@ -51,15 +53,33 @@ std::optional<FileIdentity> StatIdentity(const std::string& path) {
   return id;
 }
 
-std::string MemoKey(const FileIdentity& id) {
-  Hasher key;
-  key.UpdateDelimited("file-digest-memo-v1");
-  key.UpdateU64(id.device);
-  key.UpdateU64(id.inode);
-  key.UpdateU64(id.size);
-  key.UpdateU64(static_cast<uint64_t>(id.mtime_ns));
-  key.UpdateU64(static_cast<uint64_t>(id.ctime_ns));
-  return key.Hex();
+struct MemoKey {
+  unsigned char bytes[kDigestLen];
+
+  std::string Hex() const { return util::HexEncode(bytes, kDigestLen); }
+};
+
+// The digest of what Hasher::UpdateDelimited("file-digest-memo-v1") and an
+// UpdateU64 per identity field would feed, built in one buffer: a manifest
+// lookup computes one per header.
+MemoKey MemoKeyFor(const FileIdentity& id) {
+  static constexpr std::string_view kTag = "file-digest-memo-v1";
+  char record[8 + kTag.size() + 5 * 8];
+  size_t length = 0;
+  const auto append_u64 = [&](uint64_t value) {
+    for (int i = 0; i < 8; ++i) record[length++] = static_cast<char>(value >> (8 * i));
+  };
+  append_u64(kTag.size());
+  std::memcpy(record + length, kTag.data(), kTag.size());
+  length += kTag.size();
+  append_u64(id.device);
+  append_u64(id.inode);
+  append_u64(id.size);
+  append_u64(static_cast<uint64_t>(id.mtime_ns));
+  append_u64(static_cast<uint64_t>(id.ctime_ns));
+  MemoKey key;
+  HashBytes(std::string_view(record, length), key.bytes);
+  return key;
 }
 
 bool IsDigest(std::string_view digest) {
@@ -122,7 +142,7 @@ class DigestTable {
                                    sizeof(file_memo::kHeader)) == 0;
   }
 
-  std::optional<std::string> Lookup(const FileIdentity& identity, const std::string& key) {
+  std::optional<std::string> Lookup(const FileIdentity& identity, const MemoKey& key) {
 #if defined(__linux__)
     using namespace file_memo;
     if (!Available()) return std::nullopt;
@@ -130,16 +150,14 @@ class DigestTable {
       const TableSlot& slot = Slot(key, probe);
       if (__atomic_load_n(&slot.state, __ATOMIC_ACQUIRE) != kCommitted) continue;
       if (slot.identity != identity) continue;
-      const std::string digest(slot.digest, kDigestHexLen);
-      if (IsDigest(digest) && Checksum(slot) == std::string_view(slot.checksum, kDigestHexLen)) {
-        return digest;
-      }
+      const std::string_view digest(slot.digest, kDigestHexLen);
+      if (IsDigest(digest) && ChecksumMatches(slot)) return std::string(digest);
     }
 #endif
     return std::nullopt;
   }
 
-  bool Store(const FileIdentity& identity, const std::string& key, const std::string& digest) {
+  bool Store(const FileIdentity& identity, const MemoKey& key, const std::string& digest) {
 #if defined(__linux__)
     using namespace file_memo;
     if (!Available()) return false;
@@ -161,19 +179,36 @@ class DigestTable {
   }
 
  private:
-  static std::string Checksum(const file_memo::TableSlot& slot) {
-    Hasher checksum;
-    checksum.Update(&slot.identity, sizeof(slot.identity));
-    checksum.Update(slot.digest, sizeof(slot.digest));
-    return checksum.Hex();
+  // The identity and the digest are adjacent in a slot (file_memo_table.h
+  // asserts it), so one buffer covers both.
+  static std::string_view ChecksummedBytes(const file_memo::TableSlot& slot) {
+    return std::string_view(reinterpret_cast<const char*>(&slot.identity),
+                            sizeof(slot.identity) + sizeof(slot.digest));
   }
 
-  file_memo::TableSlot& Slot(const std::string& key, size_t probe) {
-    uint32_t bucket = 0;
-    for (size_t index = 0; index < 8; ++index) {
-      const char digit = key[index];
-      bucket = (bucket << 4) | static_cast<uint32_t>(digit <= '9' ? digit - '0' : digit - 'a' + 10);
+  static std::string Checksum(const file_memo::TableSlot& slot) {
+    return HashString(ChecksummedBytes(slot));
+  }
+
+  static bool ChecksumMatches(const file_memo::TableSlot& slot) {
+    unsigned char checksum[kDigestLen];
+    HashBytes(ChecksummedBytes(slot), checksum);
+    static constexpr char kDigits[] = "0123456789abcdef";
+    for (size_t i = 0; i < kDigestLen; ++i) {
+      if (slot.checksum[2 * i] != kDigits[checksum[i] >> 4] ||
+          slot.checksum[2 * i + 1] != kDigits[checksum[i] & 0x0f]) {
+        return false;
+      }
     }
+    return true;
+  }
+
+  // The key's first four bytes: the first eight digits of its hex form.
+  file_memo::TableSlot& Slot(const MemoKey& key, size_t probe) {
+    const uint32_t bucket = (static_cast<uint32_t>(key.bytes[0]) << 24) |
+                            (static_cast<uint32_t>(key.bytes[1]) << 16) |
+                            (static_cast<uint32_t>(key.bytes[2]) << 8) |
+                            static_cast<uint32_t>(key.bytes[3]);
     auto* slots = reinterpret_cast<file_memo::TableSlot*>(mapping_ + file_memo::kHeaderBytes);
     return slots[(bucket + probe) % file_memo::kSlotCount];
   }
@@ -185,6 +220,9 @@ DigestTable& TableFor(const std::string& memo_dir) {
   // One mapping per thread bounds address space even when a process visits many stores.
   thread_local std::string current_dir;
   thread_local std::unique_ptr<DigestTable> table;
+  if (table && !memo_dir.empty() && memo_dir.front() == '/' && memo_dir == current_dir) {
+    return *table;
+  }
   const std::string directory = !memo_dir.empty() && memo_dir.front() == '/'
       ? memo_dir : util::CurrentDir() + "/" + memo_dir;
   if (!table || current_dir != directory) {
@@ -213,10 +251,10 @@ std::optional<std::string> HashFileMemoizedAt(const std::string& path,
                        now_unix_ns - before->ctime_ns >= kUnsettledWindowNs;
   if (!settled) return HashFile(path);
 
-  const std::string key = MemoKey(*before);
+  const MemoKey key = MemoKeyFor(*before);
   DigestTable& table = TableFor(memo_dir);
   if (auto cached = table.Lookup(*before, key)) return cached;
-  const std::string memo_path = memo_dir + "/" + key;
+  const std::string memo_path = memo_dir + "/" + key.Hex();
   if (auto cached = util::ReadFile(memo_path)) {
     // Written without fsync, so a crash can leave it empty or, on some
     // filesystems, full of NULs; anything but a whole hex digest is a miss.
