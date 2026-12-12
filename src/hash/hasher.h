@@ -48,6 +48,12 @@ class Hasher {
 // One-shot convenience wrapper.
 std::string HashString(std::string_view data);
 
+inline constexpr size_t kDigestLen = 32;
+
+// HashString's digest as raw bytes, hashed on the stack: for callers that hash
+// thousands of short records per run and need no hex.
+void HashBytes(std::string_view data, unsigned char (&out)[kDigestLen]);
+
 // Hashes a file's contents, or nullopt if unreadable.
 std::optional<std::string> HashFile(const std::string& path);
 

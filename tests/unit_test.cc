@@ -48,6 +48,8 @@
 #include <utility>
 #include <vector>
 
+#include <zstd.h>
+
 #include "args/compiler_args.h"
 #include "core/link_trace.h"
 #include "trace/format.h"
@@ -1608,6 +1610,53 @@ void TestBlobCompression() {
     Check(rejected(flipped), "the " + name + " entry with a flipped bit is rejected");
   }
   Check(rejected(""), "an empty entry is rejected");
+
+  // The decoder takes the object straight from the frame when it comes first,
+  // and any other layout through the body. Both readers must agree, the one
+  // that trusts a disk layer's checksum included.
+  const auto compressed_entry = [](const std::string& body) {
+    std::string frame(ZSTD_compressBound(body.size()), '\0');
+    frame.resize(ZSTD_compress(frame.data(), frame.size(), body.data(), body.size(), 1));
+    std::string out = "VCACHE03" + hash::HashString(frame);
+    for (int i = 0; i < 8; ++i) out.push_back(static_cast<char>(frame.size() >> (8 * i)));
+    return out + frame;
+  };
+  int disagreements = 0;
+  const auto decodes = [&disagreements](const std::string& entry, storage::Blob* blob) {
+    storage::Blob unhashed;
+    const bool hashed_ok = storage::DeserializeBlob(entry, blob);
+    const bool unhashed_ok = storage::DeserializeIntactBlob(entry, &unhashed);
+    if (hashed_ok != unhashed_ok ||
+        (hashed_ok && (unhashed.object != blob->object || unhashed.depfile != blob->depfile))) {
+      ++disagreements;
+    }
+    return hashed_ok;
+  };
+  storage::Blob depfile_first;
+  Check(decodes(compressed_entry(EncodeSection(2, "o: a.h\n") + EncodeSection(1, object)),
+                &depfile_first) &&
+            depfile_first.object == object && depfile_first.depfile == "o: a.h\n",
+        "an entry whose object is not its first section decodes whole");
+  storage::Blob object_only;
+  Check(decodes(compressed_entry(EncodeSection(1, object)), &object_only) &&
+            object_only.object == object && !object_only.has_depfile,
+        "an entry that is only its object decodes");
+  std::string overlong = EncodeSection(1, object);
+  overlong[1] = static_cast<char>(overlong[1] + 1);
+  storage::Blob ignored;
+  Check(!decodes(compressed_entry(overlong), &ignored),
+        "an object section longer than the body is rejected");
+  Check(!decodes(compressed_entry(EncodeSection(1, object).substr(0, 5)), &ignored),
+        "a body shorter than a section header is rejected");
+  Check(!decodes(compressed_entry(EncodeSection(1, object) + "x"), &ignored),
+        "a body with a byte after its last section is rejected");
+  const std::string one = compressed_entry(EncodeSection(1, object));
+  const std::string frame = one.substr(8 + hash::kDigestHexLen + 8);
+  std::string two_frames = "VCACHE03" + hash::HashString(frame + frame);
+  for (int i = 0; i < 8; ++i) two_frames.push_back(static_cast<char>((2 * frame.size()) >> (8 * i)));
+  Check(!decodes(two_frames + frame + frame, &ignored), "a second frame after the first is rejected");
+  CheckEq(std::to_string(disagreements), "0",
+          "the reader that trusts a disk layer's checksum decodes every one alike");
 }
 
 // An in-memory layer, so the chain's fan-out and backfill rules can be checked
@@ -5189,6 +5238,44 @@ size_t CountFiles(const std::string& dir) {
   return util::ListFilesRecursive(dir).size();
 }
 
+// A hit's payload is hashed once: by the disk layer that read it, or by the
+// reader when the layer that served it does not check.
+void TestCacheChainIntegrity() {
+  Section("storage::CacheChain integrity");
+
+  storage::Blob blob;
+  blob.object = std::string(1 << 16, 'o');
+  const std::string entry = storage::SerializeBlob(blob);
+  std::string corrupt = entry;
+  corrupt[corrupt.size() / 2] ^= 0x01;
+  const std::string key = "ab12cd34";
+
+  {
+    TempCacheDir tmp;
+    storage::CacheChain chain;
+    chain.AddLayer(std::make_unique<storage::DiskStorage>(tmp.path(), 1 << 30, false));
+    Check(chain.Put(key, entry).stored, "the disk layer stores an entry");
+    const storage::GetResult got = chain.Get(key);
+    storage::Blob back;
+    Check(got.hit && got.intact, "the disk layer's hit says it checked the entry");
+    Check(storage::DeserializeHit(got, &back) && back.object == blob.object,
+          "and the hit decodes without a second hash");
+    util::WriteFileAtomic(EntryPath(tmp.path(), key), corrupt);
+    Check(!chain.Get(key).hit, "a corrupt entry on disk is a miss, never handed on unchecked");
+  }
+  {
+    auto unchecked = std::make_unique<FakeStorage>("s3");
+    unchecked->Seed(key, corrupt);
+    storage::CacheChain chain;
+    chain.AddLayer(std::move(unchecked));
+    const storage::GetResult got = chain.Get(key);
+    storage::Blob back;
+    Check(got.hit && !got.intact, "a layer that does not check says so");
+    Check(!storage::DeserializeHit(got, &back), "so the reader's hash rejects the flipped bit");
+  }
+  Check(storage::DeserializeIntactBlob(entry, &blob), "an intact entry decodes unhashed");
+}
+
 // Stands in for a running daemon: holds <cache>/daemon/lock the way it does.
 struct HeldDaemonLock {
   int fd = -1;
@@ -6628,6 +6715,24 @@ void TestFileDigestMemo() {
   CheckEq(hash::HashFileMemoizedAt(rlib, memo_dir, settled_now_ns()).value_or(""),
           real_digest, "a memoised digest equals HashFile");
   Check(memo_files().size() == 1, "a settled file gets one memo");
+#if defined(__linux__)
+  {
+    // Memos and table slots written by earlier releases stay reachable.
+    struct stat rlib_stat {};
+    ::stat(rlib.c_str(), &rlib_stat);
+    hash::Hasher key;
+    key.UpdateDelimited("file-digest-memo-v1");
+    key.UpdateU64(rlib_stat.st_dev);
+    key.UpdateU64(rlib_stat.st_ino);
+    key.UpdateU64(rlib_stat.st_size);
+    key.UpdateU64(static_cast<uint64_t>(rlib_stat.st_mtim.tv_sec * 1'000'000'000LL +
+                                        rlib_stat.st_mtim.tv_nsec));
+    key.UpdateU64(static_cast<uint64_t>(rlib_stat.st_ctim.tv_sec * 1'000'000'000LL +
+                                        rlib_stat.st_ctim.tv_nsec));
+    CheckEq(memo_files().empty() ? "" : util::BaseName(memo_files().front().path), key.Hex(),
+            "a memo is named by the digest of the delimited tag and the five identity fields");
+  }
+#endif
 
   const std::string planted(hash::kDigestHexLen, 'a');
   overwrite_memos(planted);
@@ -6706,6 +6811,24 @@ void TestFileDigestTable() {
   }
   Check(slot_offset != 0, "a complete entry is published");
   if (!slot_offset) return;
+  {
+    // An empty table places the entry at its first probe: the bucket earlier
+    // releases derived from the first eight hex digits of the memo key.
+    struct stat input_stat {};
+    ::stat(input.c_str(), &input_stat);
+    hash::Hasher key;
+    key.UpdateDelimited("file-digest-memo-v1");
+    key.UpdateU64(input_stat.st_dev);
+    key.UpdateU64(input_stat.st_ino);
+    key.UpdateU64(input_stat.st_size);
+    key.UpdateU64(static_cast<uint64_t>(input_stat.st_mtim.tv_sec * 1'000'000'000LL +
+                                        input_stat.st_mtim.tv_nsec));
+    key.UpdateU64(static_cast<uint64_t>(input_stat.st_ctim.tv_sec * 1'000'000'000LL +
+                                        input_stat.st_ctim.tv_nsec));
+    const size_t bucket = std::stoul(key.Hex().substr(0, 8), nullptr, 16) % kSlotCount;
+    CheckEq(std::to_string((slot_offset - kHeaderBytes) / sizeof(TableSlot)),
+            std::to_string(bucket), "a table entry sits in the bucket its key's hex prefix names");
+  }
   TableSlot slot {};
   std::memcpy(&slot, bytes.data() + slot_offset, sizeof(slot));
   const std::string planted(kDigestHexLen, 'a');
@@ -6766,6 +6889,39 @@ void TestFileDigestTable() {
     util::WriteFileAtomic(directory + "/" + kTableName, damaged_bytes);
     CheckEq(lookup(directory), original, damage + " table safely rehashes");
     CheckEq(lookup(directory), original, damage + " table fallback remains usable");
+  }
+  {
+    // Every slot committed to an identity that no longer exists, as overlay
+    // remounts and regenerated headers leave them: a new identity replaces one
+    // instead of falling back to a memo file on every lookup from then on.
+    std::string full_bytes = bytes;
+    for (size_t index = 0; index < kSlotCount; ++index) {
+      TableSlot dead {};
+      dead.state = kCommitted;
+      dead.identity.device = 0xdead;
+      dead.identity.inode = index + 1;
+      std::memcpy(dead.digest, planted.data(), kDigestHexLen);
+      const std::string dead_checksum = checksum(dead);
+      std::memcpy(dead.checksum, dead_checksum.data(), kDigestHexLen);
+      std::memcpy(full_bytes.data() + kHeaderBytes + index * sizeof(dead), &dead, sizeof(dead));
+    }
+    const std::string directory = *scratch + "/committed-full";
+    util::WriteFileAtomic(directory + "/" + kTableName, full_bytes);
+    CheckEq(lookup(directory), original, "a table full of dead identities still answers");
+    const std::string table_now = util::ReadFile(directory + "/" + kTableName).value_or("");
+    struct stat input_now {};
+    ::stat(input.c_str(), &input_now);
+    bool replaced = false;
+    for (size_t index = 0; index < kSlotCount && table_now.size() == kTableBytes; ++index) {
+      TableSlot entry {};
+      std::memcpy(&entry, table_now.data() + kHeaderBytes + index * sizeof(entry), sizeof(entry));
+      replaced |= entry.state == kCommitted && entry.identity.inode == input_now.st_ino &&
+                  std::string_view(entry.digest, kDigestHexLen) == original;
+    }
+    Check(replaced, "a full probe window replaces a slot with the new identity");
+    CheckEq(std::to_string(util::ListFilesRecursive(directory).size()), "1",
+            "and writes no memo file beside the table");
+    CheckEq(lookup(directory), original, "the replacing entry answers the next lookup");
   }
 
   CheckEq(hash::HashFileMemoizedAt(input, memo_dir, slot.identity.ctime_ns).value_or(""), original,
@@ -6991,10 +7147,16 @@ void TestCxxManifestTrace() {
     core::AddCxxTraceInputs(trace, with_roots, dir + "/proj", started_ns, memo_dir, &recorded);
     return recorded;
   };
+  // proj/link/.. is elsewhere, not proj: a lexical walk would name proj/sib.
+  util::MakeDirs(dir + "/elsewhere/deep");
+  std::error_code walk_link_error;
+  fs::create_directory_symlink(dir + "/elsewhere/deep", dir + "/proj/link", walk_link_error);
+  Check(!walk_link_error, "a symlinked directory for the walk through ..");
   const core::RecordedInputs added =
       add({dir + "/proj/a.cc", dir + "/proj/inc", dir + "/proj/opt.h", dir + "/proj/stamp.h"},
           {dir + "/proj/first/bits/c.h", dir + "/proj/first/h.h", dir + "/proj/first/../h2.h",
-           dir + "/proj/inc/none.h", "/opt/rh"},
+           dir + "/proj/inc/none.h", dir + "/proj/inc/../gen/x/h.h",
+           dir + "/proj/link/../sib/s.h", "/opt/rh"},
           {}, later_ns, roots);
   Check(added.declined.empty(), "a trace's extras are recorded");
   Check(added.files.size() == 3 && added.files[1].first == "/vcache/proj/opt.h" &&
@@ -7003,9 +7165,10 @@ void TestCxxManifestTrace() {
         "a file the depfile named is not added twice, a directory not at all, and a time "
         "macro in one the preprocessor did not read declines nothing");
   CheckEq(util::Join(added.absent, " "),
-          "/opt/rh /vcache/proj/first /vcache/proj/first/../h2.h /vcache/proj/inc/none.h",
+          "/opt/rh /vcache/proj/first /vcache/proj/inc/../gen /vcache/proj/inc/none.h "
+          "/vcache/proj/link/../sib",
           "absent paths are canonical and sorted, each the highest missing directory above "
-          "it, except through ..");
+          "it, the walk dropping only trailing components, so .. stays as spelled");
   const core::RootMap out_root = MakeRoots({dir + "/proj=proj", dir + "/no-out/gen=gen"});
   CheckEq(
       util::Join(add({}, {dir + "/no-out/gen/include/h.h"}, {}, later_ns, out_root).absent, " "),
@@ -8341,6 +8504,7 @@ int main(int argc, char** argv) {
   TestDiskStorageTornEntries();
   TestDiskStorageFiles();
   TestDiskTrimPins();
+  TestCacheChainIntegrity();
   // Also after TestWrittenFileMode, and for the same reason: it writes
   // files, which primes util::DefaultFileMode()'s cached umask.
   TestLinkTraceClassification();

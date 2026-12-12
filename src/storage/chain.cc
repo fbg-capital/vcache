@@ -6,6 +6,8 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstdint>
+#include <cstring>
 #include <memory>
 #include <optional>
 #include <string_view>
@@ -75,7 +77,7 @@ struct StoredPayload {
   bool compressed = false;
 };
 
-std::optional<StoredPayload> IntactPayload(std::string_view data) {
+std::optional<StoredPayload> IntactPayload(std::string_view data, bool hash_payload = true) {
   if (data.size() < kHeaderLen) return std::nullopt;
   StoredPayload stored;
   if (data.compare(0, kMagicLen, std::string_view(kCompressedMagic, kMagicLen)) == 0) {
@@ -90,33 +92,93 @@ std::optional<StoredPayload> IntactPayload(std::string_view data) {
   if (!ReadU64(data, &pos, &payload_len)) return std::nullopt;
   if (pos + payload_len != data.size()) return std::nullopt;
   stored.bytes = data.substr(pos, static_cast<size_t>(payload_len));
-  if (hash::HashString(stored.bytes) != digest) {
+  if (hash_payload && hash::HashString(stored.bytes) != digest) {
     VCACHE_LOG("cache entry failed checksum verification");
     return std::nullopt;
   }
   return stored;
 }
 
-// The frame must be exactly one frame that records its decompressed size, so
-// a short decompression is an error rather than a smaller object.
-std::optional<std::string> DecompressBody(std::string_view frame) {
-  const unsigned long long body_len = ZSTD_getFrameContentSize(frame.data(), frame.size());
-  if (body_len == ZSTD_CONTENTSIZE_UNKNOWN || body_len == ZSTD_CONTENTSIZE_ERROR) {
-    return std::nullopt;
+constexpr size_t kSectionHeaderLen = 1 + 8;
+
+using DecompressContext = std::unique_ptr<ZSTD_DCtx, size_t (*)(ZSTD_DCtx*)>;
+
+// Fills `out` with the next `len` bytes the frame decodes to. `last` is what
+// the final call returned: 0 once the frame has ended.
+bool DecompressNext(ZSTD_DCtx* context, ZSTD_inBuffer* in, char* out, size_t len,
+                    size_t* last) {
+  ZSTD_outBuffer buffer{out, len, 0};
+  while (buffer.pos < buffer.size) {
+    const size_t in_before = in->pos;
+    const size_t out_before = buffer.pos;
+    *last = ZSTD_decompressStream(context, &buffer, in);
+    if (ZSTD_isError(*last)) return false;
+    if (in->pos == in_before && buffer.pos == out_before) return false;
   }
-  if (ZSTD_findFrameCompressedSize(frame.data(), frame.size()) != frame.size()) {
-    return std::nullopt;
-  }
-  std::string body(static_cast<size_t>(body_len), '\0');
-  const size_t written = ZSTD_decompress(body.data(), body.size(), frame.data(), frame.size());
-  if (ZSTD_isError(written) || written != body.size()) {
-    VCACHE_LOG("cache entry failed to decompress");
-    return std::nullopt;
-  }
-  return body;
+  return true;
 }
 
 bool ParseBody(std::string_view body, Blob* blob);
+
+// The frame must be exactly one frame that records its decompressed size, so
+// a short decompression is an error rather than a smaller object. SerializeBlob
+// writes the object first, and it is most of a compile's entry: it is decoded
+// straight into blob->object rather than into a body buffer and copied out,
+// which for a 100 MB debug object saves a copy and the page faults of a second
+// buffer that size.
+bool DecompressAndParse(std::string_view frame, Blob* blob) {
+  const unsigned long long frame_body_len = ZSTD_getFrameContentSize(frame.data(), frame.size());
+  if (frame_body_len == ZSTD_CONTENTSIZE_UNKNOWN || frame_body_len == ZSTD_CONTENTSIZE_ERROR ||
+      frame_body_len > SIZE_MAX) {
+    return false;
+  }
+  if (ZSTD_findFrameCompressedSize(frame.data(), frame.size()) != frame.size()) return false;
+  const auto body_len = static_cast<size_t>(frame_body_len);
+  const DecompressContext context(ZSTD_createDCtx(), ZSTD_freeDCtx);
+  if (!context) return false;
+  ZSTD_inBuffer in{frame.data(), frame.size(), 0};
+  size_t last = 1;
+  std::string rest;
+  size_t rest_filled = 0;
+  bool decoded = true;
+  if (body_len >= kSectionHeaderLen) {
+    char header[kSectionHeaderLen];
+    decoded = DecompressNext(context.get(), &in, header, kSectionHeaderLen, &last);
+    uint64_t object_len = 0;
+    size_t pos = 1;
+    const bool object_first =
+        decoded && static_cast<SectionKind>(static_cast<unsigned char>(header[0])) ==
+                       SectionKind::kObject &&
+        ReadU64(std::string_view(header, kSectionHeaderLen), &pos, &object_len) &&
+        object_len <= body_len - kSectionHeaderLen;
+    if (object_first) {
+      blob->object.resize(static_cast<size_t>(object_len));
+      decoded = DecompressNext(context.get(), &in, blob->object.data(), blob->object.size(),
+                               &last);
+      rest.resize(body_len - kSectionHeaderLen - blob->object.size());
+    } else if (decoded) {
+      rest.resize(body_len);
+      std::memcpy(rest.data(), header, kSectionHeaderLen);
+      rest_filled = kSectionHeaderLen;
+    }
+  } else {
+    rest.resize(body_len);
+  }
+  decoded = decoded && DecompressNext(context.get(), &in, rest.data() + rest_filled,
+                                      rest.size() - rest_filled, &last);
+  if (decoded && last != 0) {
+    // Every byte the frame declares has been decoded; it must end here.
+    char extra;
+    ZSTD_outBuffer tail{&extra, 1, 0};
+    last = ZSTD_decompressStream(context.get(), &tail, &in);
+    decoded = !ZSTD_isError(last) && tail.pos == 0;
+  }
+  if (!decoded || last != 0 || in.pos != in.size) {
+    VCACHE_LOG("cache entry failed to decompress");
+    return false;
+  }
+  return ParseBody(rest, blob);
+}
 
 }  // namespace
 
@@ -162,14 +224,29 @@ std::string SerializeBlob(const Blob& blob) {
   return EncodeEntry(kMagic, body);
 }
 
-bool DeserializeBlob(const std::string& data, Blob* blob) {
-  const std::optional<StoredPayload> stored = IntactPayload(data);
+namespace {
+
+bool DeserializePayload(const std::string& data, bool hash_payload, Blob* blob) {
+  const std::optional<StoredPayload> stored = IntactPayload(data, hash_payload);
   if (!stored) return false;
   // An uncompressed body stays in `data`. Sections are views into it; each
   // field is filled once from its view, so the body is not copied aside.
   if (!stored->compressed) return ParseBody(stored->bytes, blob);
-  const std::optional<std::string> body = DecompressBody(stored->bytes);
-  return body && ParseBody(*body, blob);
+  return DecompressAndParse(stored->bytes, blob);
+}
+
+}  // namespace
+
+bool DeserializeBlob(const std::string& data, Blob* blob) {
+  return DeserializePayload(data, /*hash_payload=*/true, blob);
+}
+
+bool DeserializeIntactBlob(const std::string& data, Blob* blob) {
+  return DeserializePayload(data, /*hash_payload=*/false, blob);
+}
+
+bool DeserializeHit(const GetResult& got, Blob* blob) {
+  return got.intact ? DeserializeIntactBlob(got.value, blob) : DeserializeBlob(got.value, blob);
 }
 
 namespace {
@@ -287,6 +364,7 @@ GetResult CacheChain::Get(const std::string& key) {
     result.hit = true;
     result.value = std::move(value);
     result.layer = layers_[i]->Name();
+    result.intact = layers_[i]->checks_entries();
 
     // Backfill the faster layers this lookup passed through.
     for (size_t j = 0; j < i; ++j) {
@@ -315,6 +393,7 @@ GetResult CacheChain::GetLocal(const std::string& key) {
     result.hit = true;
     result.value = std::move(value);
     result.layer = layer->Name();
+    result.intact = layer->checks_entries();
     return result;
   }
   return result;
@@ -341,6 +420,7 @@ GetResult CacheChain::GetAfter(const std::string& key, const std::string& after)
     result.hit = true;
     result.value = std::move(value);
     result.layer = layer->Name();
+    result.intact = layer->checks_entries();
     return result;
   }
   return result;

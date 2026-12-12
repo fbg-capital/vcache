@@ -37,6 +37,10 @@ class Storage {
   // machine's copy skips.
   virtual bool remote() const { return false; }
 
+  // True for a layer whose Get returns only what BlobIntact accepted, so the
+  // reader need not hash the same bytes again (DeserializeIntactBlob).
+  virtual bool checks_entries() const { return false; }
+
   // Frees space according to the backend's own policy. No-op where the
   // backend has no local size budget.
   virtual void Trim() {}
@@ -122,5 +126,10 @@ bool DeserializeBlob(const std::string& data, Blob* blob);
 // a matching checksum. Unlike DeserializeBlob it neither decompresses nor
 // parses, so a layer can afford it on every read.
 bool BlobIntact(std::string_view data);
+
+// DeserializeBlob for bytes BlobIntact has already accepted in this process:
+// the same parse, without hashing the payload a second time. A large object's
+// entry is tens of megabytes.
+bool DeserializeIntactBlob(const std::string& data, Blob* blob);
 
 }  // namespace vcache::storage

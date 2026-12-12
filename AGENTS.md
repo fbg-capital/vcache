@@ -188,7 +188,7 @@ make kernel-test                       # Linux kernel recipe, by hand only
 make clean / make distclean            # distclean also drops the fetched third-party trees
 ```
 
-Baseline on `fbg` after compressed store entries: **1763 unit / 1555 integration checks, 0 failed**.
+Baseline on `fbg` after the manifest hit-cost work: **1784 unit / 1563 integration checks, 0 failed**.
 Any PR must keep both at zero failures.
 
 - Unit tests: one `Section("...")` per area, `Check(cond, "what")` / `CheckEq(actual,

@@ -658,10 +658,13 @@ void AddCxxTraceInputs(const CxxTraceInputs& trace, const RootMap& roots, const 
   // Below a directory that does not exist, one stat of the directory stands
   // for every probe inside it: nothing can appear there without it. gcc probes
   // each header in each -I directory, so this cuts its list to what clang,
-  // which skips a missing directory, records anyway. The walk stops at "..",
-  // which would cross a symlink lexically, and at the working directory and
-  // every root: above a root, the path would name one tree's location, and a
-  // tree elsewhere would check that instead of its own.
+  // which skips a missing directory, records anyway. The walk only drops
+  // trailing components, so it passes a ".." safely: the kernel resolves the
+  // shorter spelling exactly as the start of the longer one, symlinks
+  // included, and gcc spells its own C++ directories through "..". It stops
+  // at the working directory and every root: above a root, the path would
+  // name one tree's location, and a tree elsewhere would check that instead
+  // of its own.
   std::set<std::string> walk_stops = {WithoutDotSegments(cwd)};
   for (const Root& root : roots.roots()) walk_stops.insert(root.path);
   std::map<std::string, bool> exists;
@@ -675,13 +678,11 @@ void AddCxxTraceInputs(const CxxTraceInputs& trace, const RootMap& roots, const 
   };
   for (const std::string& path : trace.absent) {
     std::string highest = path;
-    if (highest.find("/../") == std::string::npos) {
-      for (std::string parent = util::DirName(highest);
-           walk_stops.count(highest) == 0 && parent.size() > 1 && parent != highest &&
-           !present(parent);
-           parent = util::DirName(parent)) {
-        highest = parent;
-      }
+    for (std::string parent = util::DirName(highest);
+         walk_stops.count(highest) == 0 && parent.size() > 1 && parent != highest &&
+         !present(parent);
+         parent = util::DirName(parent)) {
+      highest = parent;
     }
     recorded->absent.push_back(roots.Canonicalize(highest));
   }

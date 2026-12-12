@@ -212,13 +212,20 @@ depfile's does. A traced file is not scanned for time macros or `.incbin`: the
 preprocessor did not read it. Each absent path is stored as the highest of its
 ancestors that does not exist either: nothing can appear below a missing
 directory without it appearing too, and gcc probes every header in every `-I`
-directory. For `src/daemon/server.cc` a state holds 1091 absent paths under gcc
-and 902 under clang. The walk stops at the working directory and at every
-root: above a root the path would name this tree's location, and a tree whose
-root exists would check that location instead of its own. A path through `..`
-is stored as probed, since resolving it could cross a symlink, and is compared
-with what was read as spelled. Absent paths are canonicalised through the roots
-like files, so a tree at another path checks its own.
+directory. The walk drops trailing components only, so it passes a `..`: the
+kernel resolves the shorter spelling exactly as it resolves the start of the
+longer one, symlinks included, while collapsing `a/link/../b` to `a/b` could
+name another directory. The rest of the path, `..` included, stays as spelled
+and is compared with what was read as spelled. gcc spells its own C++
+directories through `..` (`.../lib/gcc/<target>/<N>/../../../../include/c++/<N>`)
+and probes every header from a `-I` directory there too: for dc's
+`OkxfRestConnection.cpp` under devtoolset-11 the walk through `..` cuts a state
+from 4518 absent paths to 1104. For `src/daemon/server.cc` a state holds 893
+absent paths under gcc 16 and 997 under clang 22. The walk stops at the working
+directory and at every root: above a root the path would name this tree's
+location, and a tree whose root exists would check that location instead of
+its own. Absent paths are canonicalised through the roots like files, so a
+tree at another path checks its own.
 
 Probes ending in `/..` are kept too: Clang can probe `first/sub/..` before
 resolving `<sub/../a.h>`, and creating `first/sub` can change which header wins.
@@ -279,10 +286,8 @@ list on purpose, to compare it with the trace.
 The state's files come from the depfile, less a PCH the manifest key already
 identifies, whose bytes may differ between trees that share one identity. Its
 absent paths come from the list: relative ones joined to the working directory,
-canonicalised through the roots, each stored as its highest missing ancestor (a
-path spelled through `..`, as clang spells its C++ include directories, is
-stored as spelled and costs one `lstat` on every lookup: 313 of clang's 1202
-for `src/daemon/server.cc`), with the same noise dropped as from a trace's
+canonicalised through the roots, each stored as its highest missing ancestor
+by the same walk, with the same noise dropped as from a trace's
 absent paths: what the link cache drops, the scratch directory, the keyed PCHs,
 and the compiler's own trees outside every include directory, found from the
 driver's prefix. The tracer's other rules have nothing to act on: the list

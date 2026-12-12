@@ -23,12 +23,18 @@ struct GetResult {
   bool hit = false;
   std::string value;
   std::string layer;  // name of the layer that served the hit
+  // The serving layer checked `value` with BlobIntact (Storage::checks_entries).
+  bool intact = false;
 
   // One entry per layer that failed for a reason other than the entry being
   // absent, formatted "<layer>: <detail>". A miss contributes nothing here:
   // the point is to tell a cold cache apart from a broken one.
   std::vector<std::string> errors;
 };
+
+// DeserializeBlob of a hit's value, without the second hash of its payload
+// when the layer that served it checked it already.
+bool DeserializeHit(const GetResult& got, Blob* blob);
 
 struct PutResult {
   bool stored = false;  // at least one writable layer took it

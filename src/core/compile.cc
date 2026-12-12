@@ -772,7 +772,7 @@ std::string SerializeDepManifest(const std::vector<DepManifestEntry>& entries) {
 std::vector<DepManifestEntry> DepManifestEntries(const storage::GetResult& got) {
   std::vector<DepManifestEntry> entries;
   storage::Blob blob;
-  if (!got.hit || !storage::DeserializeBlob(got.value, &blob) || !blob.has_dep_manifest) {
+  if (!got.hit || !storage::DeserializeHit(got, &blob) || !blob.has_dep_manifest) {
     return entries;
   }
   if (!ParseManifest(blob.dep_manifest, &entries)) {
@@ -886,7 +886,7 @@ int RunDepScan(const std::vector<std::string>& argv, const Config& config,
         storage::GetResult result = cache->Get(entry.result_key);
         media_failed |= ReportCacheMediaErrors(result.errors, cache_dir);
         storage::Blob blob;
-        if (!result.hit || !storage::DeserializeBlob(result.value, &blob) ||
+        if (!result.hit || !storage::DeserializeHit(result, &blob) ||
             !blob.has_depfile) {
           VCACHE_LOG("dep scan: manifest entry matched but its result is gone");
           continue;
@@ -1252,7 +1252,7 @@ std::vector<CxxManifestState> CxxManifestStates(const storage::GetResult& got,
                                                 bool log_if_absent) {
   std::vector<CxxManifestState> states;
   storage::Blob blob;
-  if (!got.hit || !storage::DeserializeBlob(got.value, &blob) || !blob.has_dep_manifest) {
+  if (!got.hit || !storage::DeserializeHit(got, &blob) || !blob.has_dep_manifest) {
     if (log_if_absent) VCACHE_LOG("cxx manifest: none stored");
     return states;
   }
@@ -1904,7 +1904,7 @@ int RunCompile(const std::vector<std::string>& argv, const Config& config,
     media_failed |= ReportCacheMediaErrors(got.errors, cache_dir);
     if (got.hit) {
       storage::Blob blob;
-      const bool blob_decoded = storage::DeserializeBlob(got.value, &blob);
+      const bool blob_decoded = storage::DeserializeHit(got, &blob);
       // Dependency flags are not in the key, so an entry stored by a compile
       // without -MD serves this one too, and has no depfile to replay. The
       // recompile stores one, and the entry then serves both shapes.
