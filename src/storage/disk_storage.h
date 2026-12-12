@@ -35,6 +35,7 @@ class DiskStorage : public Storage {
   bool Get(const std::string& key, std::string* value) override;
   bool Put(const std::string& key, const std::string& value) override;
   bool writable() const override { return !read_only_; }
+  bool checks_entries() const override { return true; }
   void Trim() override;
 
   // Deletes every cache entry, and the daemon's upload journal when no daemon

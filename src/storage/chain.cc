@@ -75,7 +75,7 @@ struct StoredPayload {
   bool compressed = false;
 };
 
-std::optional<StoredPayload> IntactPayload(std::string_view data) {
+std::optional<StoredPayload> IntactPayload(std::string_view data, bool hash_payload = true) {
   if (data.size() < kHeaderLen) return std::nullopt;
   StoredPayload stored;
   if (data.compare(0, kMagicLen, std::string_view(kCompressedMagic, kMagicLen)) == 0) {
@@ -90,7 +90,7 @@ std::optional<StoredPayload> IntactPayload(std::string_view data) {
   if (!ReadU64(data, &pos, &payload_len)) return std::nullopt;
   if (pos + payload_len != data.size()) return std::nullopt;
   stored.bytes = data.substr(pos, static_cast<size_t>(payload_len));
-  if (hash::HashString(stored.bytes) != digest) {
+  if (hash_payload && hash::HashString(stored.bytes) != digest) {
     VCACHE_LOG("cache entry failed checksum verification");
     return std::nullopt;
   }
@@ -162,14 +162,30 @@ std::string SerializeBlob(const Blob& blob) {
   return EncodeEntry(kMagic, body);
 }
 
-bool DeserializeBlob(const std::string& data, Blob* blob) {
-  const std::optional<StoredPayload> stored = IntactPayload(data);
+namespace {
+
+bool DeserializePayload(const std::string& data, bool hash_payload, Blob* blob) {
+  const std::optional<StoredPayload> stored = IntactPayload(data, hash_payload);
   if (!stored) return false;
   // An uncompressed body stays in `data`. Sections are views into it; each
   // field is filled once from its view, so the body is not copied aside.
   if (!stored->compressed) return ParseBody(stored->bytes, blob);
   const std::optional<std::string> body = DecompressBody(stored->bytes);
   return body && ParseBody(*body, blob);
+}
+
+}  // namespace
+
+bool DeserializeBlob(const std::string& data, Blob* blob) {
+  return DeserializePayload(data, /*hash_payload=*/true, blob);
+}
+
+bool DeserializeIntactBlob(const std::string& data, Blob* blob) {
+  return DeserializePayload(data, /*hash_payload=*/false, blob);
+}
+
+bool DeserializeHit(const GetResult& got, Blob* blob) {
+  return got.intact ? DeserializeIntactBlob(got.value, blob) : DeserializeBlob(got.value, blob);
 }
 
 namespace {
@@ -287,6 +303,7 @@ GetResult CacheChain::Get(const std::string& key) {
     result.hit = true;
     result.value = std::move(value);
     result.layer = layers_[i]->Name();
+    result.intact = layers_[i]->checks_entries();
 
     // Backfill the faster layers this lookup passed through.
     for (size_t j = 0; j < i; ++j) {
@@ -315,6 +332,7 @@ GetResult CacheChain::GetLocal(const std::string& key) {
     result.hit = true;
     result.value = std::move(value);
     result.layer = layer->Name();
+    result.intact = layer->checks_entries();
     return result;
   }
   return result;
@@ -341,6 +359,7 @@ GetResult CacheChain::GetAfter(const std::string& key, const std::string& after)
     result.hit = true;
     result.value = std::move(value);
     result.layer = layer->Name();
+    result.intact = layer->checks_entries();
     return result;
   }
   return result;

@@ -5189,6 +5189,44 @@ size_t CountFiles(const std::string& dir) {
   return util::ListFilesRecursive(dir).size();
 }
 
+// A hit's payload is hashed once: by the disk layer that read it, or by the
+// reader when the layer that served it does not check.
+void TestCacheChainIntegrity() {
+  Section("storage::CacheChain integrity");
+
+  storage::Blob blob;
+  blob.object = std::string(1 << 16, 'o');
+  const std::string entry = storage::SerializeBlob(blob);
+  std::string corrupt = entry;
+  corrupt[corrupt.size() / 2] ^= 0x01;
+  const std::string key = "ab12cd34";
+
+  {
+    TempCacheDir tmp;
+    storage::CacheChain chain;
+    chain.AddLayer(std::make_unique<storage::DiskStorage>(tmp.path(), 1 << 30, false));
+    Check(chain.Put(key, entry).stored, "the disk layer stores an entry");
+    const storage::GetResult got = chain.Get(key);
+    storage::Blob back;
+    Check(got.hit && got.intact, "the disk layer's hit says it checked the entry");
+    Check(storage::DeserializeHit(got, &back) && back.object == blob.object,
+          "and the hit decodes without a second hash");
+    util::WriteFileAtomic(EntryPath(tmp.path(), key), corrupt);
+    Check(!chain.Get(key).hit, "a corrupt entry on disk is a miss, never handed on unchecked");
+  }
+  {
+    auto unchecked = std::make_unique<FakeStorage>("s3");
+    unchecked->Seed(key, corrupt);
+    storage::CacheChain chain;
+    chain.AddLayer(std::move(unchecked));
+    const storage::GetResult got = chain.Get(key);
+    storage::Blob back;
+    Check(got.hit && !got.intact, "a layer that does not check says so");
+    Check(!storage::DeserializeHit(got, &back), "so the reader's hash rejects the flipped bit");
+  }
+  Check(storage::DeserializeIntactBlob(entry, &blob), "an intact entry decodes unhashed");
+}
+
 // Stands in for a running daemon: holds <cache>/daemon/lock the way it does.
 struct HeldDaemonLock {
   int fd = -1;
@@ -8384,6 +8422,7 @@ int main(int argc, char** argv) {
   TestDiskStorageTornEntries();
   TestDiskStorageFiles();
   TestDiskTrimPins();
+  TestCacheChainIntegrity();
   // Also after TestWrittenFileMode, and for the same reason: it writes
   // files, which primes util::DefaultFileMode()'s cached umask.
   TestLinkTraceClassification();
