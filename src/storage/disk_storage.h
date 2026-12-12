@@ -13,6 +13,10 @@
 // the budget -- cheap to detect from the one shard already being walked, and
 // an event rather than a state, so a permanently oversized shard does not
 // re-trigger it on every store.  See Put() for the measurements behind that.
+//
+// Entries are not fsynced: an fsync per store stalled a busy disk for minutes
+// across a build. Every entry carries its length and checksum (BlobIntact), so
+// one a crash tore reads as a miss and is replaced by the next store.
 #pragma once
 
 #include <cstdint>

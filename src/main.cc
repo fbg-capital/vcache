@@ -293,13 +293,20 @@ int JobserverEnv(const vcache::core::Config& config) {
 
 // Reads one blob from stdin and stores it through the running daemon. The
 // integration tests use it to put two values of one key faster than a compile.
-int TestDaemonPut(const vcache::core::Config& config, const std::string& key) {
+// `as_entry` stores the bytes as an entry's object instead, for a test whose
+// value has to come back off the disk layer, which reads whole entries only.
+int TestDaemonPut(const vcache::core::Config& config, const std::string& key, bool as_entry) {
   std::string value;
   char buf[8192];
   while (true) {
     const size_t n = std::fread(buf, 1, sizeof(buf), stdin);
     if (n > 0) value.append(buf, n);
     if (n < sizeof(buf)) break;
+  }
+  if (as_entry) {
+    vcache::storage::Blob blob;
+    blob.object = std::move(value);
+    value = vcache::storage::SerializeBlob(blob);
   }
   std::string why;
   auto client = vcache::daemon::DaemonClient::Connect(config, &why);
@@ -442,6 +449,29 @@ int EvictEntry(const vcache::core::Config& config, const std::string& key) {
   return 1;
 }
 
+// Prints what the disk entry under `key` holds: output sizes, sidecars, then
+// its metadata. The integration tests read entries through it, since a
+// compressed entry is not legible on disk.
+int TestShowEntry(const vcache::core::Config& config, const std::string& key) {
+  vcache::storage::DiskStorage disk(config.disk.dir, config.disk.max_size, /*read_only=*/true);
+  std::string value;
+  vcache::storage::Blob blob;
+  if (!disk.Get(key, &value) || !vcache::storage::DeserializeBlob(value, &blob)) {
+    ::fprintf(stderr, "vcache: no readable entry %s in %s\n", key.c_str(),
+              config.disk.dir.c_str());
+    return 1;
+  }
+  std::printf("object %zu\n", blob.object.size());
+  for (const auto& file : blob.files) {
+    std::printf("file %s %zu\n", file.name.c_str(), file.contents.size());
+  }
+  for (const auto& file : blob.sidecar_files) {
+    std::printf("sidecar %s %s\n", file.name.c_str(), file.digest.c_str());
+  }
+  std::printf("meta:\n%s", blob.meta.c_str());
+  return 0;
+}
+
 int ShowCosts(const vcache::core::Config& config) {
   const std::string text = vcache::core::FormatCosts(config.disk.dir);
   std::fputs(text.c_str(), stdout);
@@ -518,7 +548,8 @@ int main(int argc, char** argv) {
           "Vendored components under third-party/ keep their own licences:\n"
           "BLAKE3 (Apache 2.0 with LLVM exception), toml++ (MIT), Boost "
           "(BSL-1.0),\n"
-          "gperftools (BSD 3-clause), the curl.h subset (curl licence).\n",
+          "gperftools (BSD 3-clause), zstd (BSD 3-clause), the curl.h subset "
+          "(curl licence).\n",
           kVersion);
       return 0;
     }
@@ -545,12 +576,19 @@ int main(int argc, char** argv) {
     if (first == "--start-daemon") return StartDaemon(config);
     if (first == "--stop-daemon") return StopDaemon(config);
     if (first == "--daemon-status") return DaemonStatus(config);
-    if (first == "--test-put") {
+    if (first == "--test-put" || first == "--test-put-entry") {
       if (argc < 3) {
-        ::fprintf(stderr, "vcache: --test-put needs a key\n");
+        ::fprintf(stderr, "vcache: %s needs a key\n", first.c_str());
         return 1;
       }
-      return TestDaemonPut(config, argv[2]);
+      return TestDaemonPut(config, argv[2], /*as_entry=*/first == "--test-put-entry");
+    }
+    if (first == "--test-show-entry") {
+      if (argc < 3) {
+        ::fprintf(stderr, "vcache: --test-show-entry needs a key\n");
+        return 1;
+      }
+      return TestShowEntry(config, argv[2]);
     }
     if (first == "--daemon-foreground") return RunDaemonForeground(config);
     if (first == "--jobserver-env") return JobserverEnv(config);

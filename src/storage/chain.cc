@@ -2,8 +2,12 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "storage/chain.h"
 
+#include <zstd.h>
+
 #include <algorithm>
 #include <cctype>
+#include <memory>
+#include <optional>
 #include <string_view>
 
 #include "hash/hasher.h"
@@ -17,6 +21,15 @@ namespace {
 // what should happen to an entry this build cannot interpret. '02' added the
 // per-file flags byte that carries the execute bit.
 constexpr char kMagic[8] = {'V', 'C', 'A', 'C', 'H', 'E', '0', '2'};
+// The '02' body in one zstd frame. Both are written and both are read: a body
+// compression does not shrink stays '02', and so do entries stored before it.
+constexpr char kCompressedMagic[8] = {'V', 'C', 'A', 'C', 'H', 'E', '0', '3'};
+constexpr size_t kMagicLen = sizeof(kMagic);
+constexpr size_t kHeaderLen = kMagicLen + hash::kDigestHexLen + 8;
+
+// ccache's default. A -O0 -g object shrinks about sixfold at this level, and
+// higher levels cost compile-side CPU for a few percent more.
+constexpr int kEntryZstdLevel = 1;
 
 void AppendU64(std::string* out, uint64_t value) {
   for (int i = 0; i < 8; ++i) out->push_back(static_cast<char>(value >> (8 * i)));
@@ -43,7 +56,71 @@ void AppendSection(std::string* out, SectionKind kind, const std::string& payloa
   out->append(payload);
 }
 
+// A checksum over what is stored catches truncated uploads, bit rot and an
+// entry a crash left torn; a corrupt object silently linked into a binary
+// would be far worse than a miss. The length makes a short file fail before
+// any hashing.
+std::string EncodeEntry(const char (&magic)[kMagicLen], std::string_view payload) {
+  std::string out;
+  out.reserve(kHeaderLen + payload.size());
+  out.append(magic, kMagicLen);
+  out.append(hash::HashString(payload));
+  AppendU64(&out, payload.size());
+  out.append(payload);
+  return out;
+}
+
+struct StoredPayload {
+  std::string_view bytes;
+  bool compressed = false;
+};
+
+std::optional<StoredPayload> IntactPayload(std::string_view data) {
+  if (data.size() < kHeaderLen) return std::nullopt;
+  StoredPayload stored;
+  if (data.compare(0, kMagicLen, std::string_view(kCompressedMagic, kMagicLen)) == 0) {
+    stored.compressed = true;
+  } else if (data.compare(0, kMagicLen, std::string_view(kMagic, kMagicLen)) != 0) {
+    return std::nullopt;
+  }
+  size_t pos = kMagicLen;
+  const std::string_view digest = data.substr(pos, hash::kDigestHexLen);
+  pos += hash::kDigestHexLen;
+  uint64_t payload_len = 0;
+  if (!ReadU64(data, &pos, &payload_len)) return std::nullopt;
+  if (pos + payload_len != data.size()) return std::nullopt;
+  stored.bytes = data.substr(pos, static_cast<size_t>(payload_len));
+  if (hash::HashString(stored.bytes) != digest) {
+    VCACHE_LOG("cache entry failed checksum verification");
+    return std::nullopt;
+  }
+  return stored;
+}
+
+// The frame must be exactly one frame that records its decompressed size, so
+// a short decompression is an error rather than a smaller object.
+std::optional<std::string> DecompressBody(std::string_view frame) {
+  const unsigned long long body_len = ZSTD_getFrameContentSize(frame.data(), frame.size());
+  if (body_len == ZSTD_CONTENTSIZE_UNKNOWN || body_len == ZSTD_CONTENTSIZE_ERROR) {
+    return std::nullopt;
+  }
+  if (ZSTD_findFrameCompressedSize(frame.data(), frame.size()) != frame.size()) {
+    return std::nullopt;
+  }
+  std::string body(static_cast<size_t>(body_len), '\0');
+  const size_t written = ZSTD_decompress(body.data(), body.size(), frame.data(), frame.size());
+  if (ZSTD_isError(written) || written != body.size()) {
+    VCACHE_LOG("cache entry failed to decompress");
+    return std::nullopt;
+  }
+  return body;
+}
+
+bool ParseBody(std::string_view body, Blob* blob);
+
 }  // namespace
+
+bool BlobIntact(std::string_view data) { return IntactPayload(data).has_value(); }
 
 std::string SerializeBlob(const Blob& blob) {
   std::string body;
@@ -75,41 +152,29 @@ std::string SerializeBlob(const Blob& blob) {
     AppendSection(&body, SectionKind::kSidecarFile, payload);
   }
 
-  // A checksum over the body catches truncated uploads and bit rot; a corrupt
-  // object silently linked into a binary would be far worse than a miss.
-  const std::string digest = hash::HashString(body);
-
-  std::string out;
-  out.reserve(body.size() + 96);
-  out.append(kMagic, sizeof(kMagic));
-  out.append(digest);  // 64 hex characters
-  AppendU64(&out, body.size());
-  out.append(body);
-  return out;
+  const size_t bound = ZSTD_compressBound(body.size());
+  const std::unique_ptr<char[]> frame(new char[bound]);
+  const size_t frame_len =
+      ZSTD_compress(frame.get(), bound, body.data(), body.size(), kEntryZstdLevel);
+  if (!ZSTD_isError(frame_len) && frame_len < body.size()) {
+    return EncodeEntry(kCompressedMagic, std::string_view(frame.get(), frame_len));
+  }
+  return EncodeEntry(kMagic, body);
 }
 
 bool DeserializeBlob(const std::string& data, Blob* blob) {
-  size_t pos = 0;
-  if (data.size() < sizeof(kMagic) + hash::kDigestHexLen + 8) return false;
-  if (data.compare(0, sizeof(kMagic), kMagic, sizeof(kMagic)) != 0) return false;
-  pos += sizeof(kMagic);
+  const std::optional<StoredPayload> stored = IntactPayload(data);
+  if (!stored) return false;
+  // An uncompressed body stays in `data`. Sections are views into it; each
+  // field is filled once from its view, so the body is not copied aside.
+  if (!stored->compressed) return ParseBody(stored->bytes, blob);
+  const std::optional<std::string> body = DecompressBody(stored->bytes);
+  return body && ParseBody(*body, blob);
+}
 
-  const std::string_view all(data);
-  const std::string_view digest = all.substr(pos, hash::kDigestHexLen);
-  pos += hash::kDigestHexLen;
+namespace {
 
-  uint64_t body_len = 0;
-  if (!ReadU64(all, &pos, &body_len)) return false;
-  if (pos + body_len != data.size()) return false;
-
-  // The body stays in `data`. Sections are views into it; each field is
-  // filled once from its view, so the body is not copied aside for the hash.
-  const std::string_view body = all.substr(pos, static_cast<size_t>(body_len));
-  if (hash::HashString(body) != digest) {
-    VCACHE_LOG("cache entry failed checksum verification");
-    return false;
-  }
-
+bool ParseBody(std::string_view body, Blob* blob) {
   size_t bpos = 0;
   while (bpos < body.size()) {
     if (bpos + 1 > body.size()) return false;
@@ -178,6 +243,8 @@ bool DeserializeBlob(const std::string& data, Blob* blob) {
   }
   return true;
 }
+
+}  // namespace
 
 void CacheChain::AddLayer(std::unique_ptr<Storage> layer) {
   if (layer != nullptr) layers_.push_back(std::move(layer));

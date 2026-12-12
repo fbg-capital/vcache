@@ -34,9 +34,10 @@ bool AddExecuteBitsUnderUmask(const std::string& path);
 std::optional<std::string> ReadFile(const std::string& path);
 
 // Writes via a temporary file in the same directory followed by rename(2), so a
-// reader never observes a partially written cache entry. `durable` fsyncs
-// before the rename; cache entries and memos need that, a build output or a
-// replaceable statistic does not.
+// reader never observes a partially written file while the system stays up.
+// `durable` fsyncs before the rename, for a memo that nothing verifies on
+// read; a cache entry verifies itself, and a build output or a replaceable
+// statistic does not need it.
 bool WriteFileAtomic(const std::string& path, std::string_view contents,
                      bool durable = true);
 

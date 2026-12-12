@@ -236,12 +236,13 @@ bool WriteFileAtomic(const std::string& path, std::string_view contents, bool du
     }
     written += static_cast<size_t>(n);
   }
-  // Cache entries and memos must survive a crash intact, so flush before the
-  // rename: a torn entry would be served to every later build. A build output
-  // vcache writes into the tree is not worth the fsync, nor the slower rename
-  // that follows one: it can be restored from the cache again, and after a
-  // crash the build tool re-checks it like anything else it produced. A cost
-  // file is a statistic: losing it costs an estimate, not a wrong object.
+  // A memo nothing verifies on read must survive a crash intact, so flush it
+  // before the rename. A cache entry carries its own length and checksum and
+  // reads as a miss when torn. A build output vcache writes into the tree is
+  // not worth the fsync, nor the slower rename that follows one: it can be
+  // restored from the cache again, and after a crash the build tool re-checks
+  // it like anything else it produced. A cost file is a statistic: losing it
+  // costs an estimate, not a wrong object.
   if (ok && durable && ::fsync(fd) != 0) {
     saved_errno = errno;
     ok = false;
