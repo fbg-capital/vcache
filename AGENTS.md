@@ -188,7 +188,7 @@ make kernel-test                       # Linux kernel recipe, by hand only
 make clean / make distclean            # distclean also drops the fetched third-party trees
 ```
 
-Baseline on `fbg` after split-DWARF caching: **1711 unit / 1456 integration checks, 0 failed**.
+Baseline on `fbg` after the tracer's missing-libc-symbol fallbacks: **1711 unit / 1464 integration checks, 0 failed**.
 Any PR must keep both at zero failures.
 
 - Unit tests: one `Section("...")` per area, `Check(cond, "what")` / `CheckEq(actual,
