@@ -48,6 +48,8 @@
 #include <utility>
 #include <vector>
 
+#include <zstd.h>
+
 #include "args/compiler_args.h"
 #include "core/link_trace.h"
 #include "trace/format.h"
@@ -1608,6 +1610,53 @@ void TestBlobCompression() {
     Check(rejected(flipped), "the " + name + " entry with a flipped bit is rejected");
   }
   Check(rejected(""), "an empty entry is rejected");
+
+  // The decoder takes the object straight from the frame when it comes first,
+  // and any other layout through the body. Both readers must agree, the one
+  // that trusts a disk layer's checksum included.
+  const auto compressed_entry = [](const std::string& body) {
+    std::string frame(ZSTD_compressBound(body.size()), '\0');
+    frame.resize(ZSTD_compress(frame.data(), frame.size(), body.data(), body.size(), 1));
+    std::string out = "VCACHE03" + hash::HashString(frame);
+    for (int i = 0; i < 8; ++i) out.push_back(static_cast<char>(frame.size() >> (8 * i)));
+    return out + frame;
+  };
+  int disagreements = 0;
+  const auto decodes = [&disagreements](const std::string& entry, storage::Blob* blob) {
+    storage::Blob unhashed;
+    const bool hashed_ok = storage::DeserializeBlob(entry, blob);
+    const bool unhashed_ok = storage::DeserializeIntactBlob(entry, &unhashed);
+    if (hashed_ok != unhashed_ok ||
+        (hashed_ok && (unhashed.object != blob->object || unhashed.depfile != blob->depfile))) {
+      ++disagreements;
+    }
+    return hashed_ok;
+  };
+  storage::Blob depfile_first;
+  Check(decodes(compressed_entry(EncodeSection(2, "o: a.h\n") + EncodeSection(1, object)),
+                &depfile_first) &&
+            depfile_first.object == object && depfile_first.depfile == "o: a.h\n",
+        "an entry whose object is not its first section decodes whole");
+  storage::Blob object_only;
+  Check(decodes(compressed_entry(EncodeSection(1, object)), &object_only) &&
+            object_only.object == object && !object_only.has_depfile,
+        "an entry that is only its object decodes");
+  std::string overlong = EncodeSection(1, object);
+  overlong[1] = static_cast<char>(overlong[1] + 1);
+  storage::Blob ignored;
+  Check(!decodes(compressed_entry(overlong), &ignored),
+        "an object section longer than the body is rejected");
+  Check(!decodes(compressed_entry(EncodeSection(1, object).substr(0, 5)), &ignored),
+        "a body shorter than a section header is rejected");
+  Check(!decodes(compressed_entry(EncodeSection(1, object) + "x"), &ignored),
+        "a body with a byte after its last section is rejected");
+  const std::string one = compressed_entry(EncodeSection(1, object));
+  const std::string frame = one.substr(8 + hash::kDigestHexLen + 8);
+  std::string two_frames = "VCACHE03" + hash::HashString(frame + frame);
+  for (int i = 0; i < 8; ++i) two_frames.push_back(static_cast<char>((2 * frame.size()) >> (8 * i)));
+  Check(!decodes(two_frames + frame + frame, &ignored), "a second frame after the first is rejected");
+  CheckEq(std::to_string(disagreements), "0",
+          "the reader that trusts a disk layer's checksum decodes every one alike");
 }
 
 // An in-memory layer, so the chain's fan-out and backfill rules can be checked
