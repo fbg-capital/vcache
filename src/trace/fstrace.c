@@ -992,8 +992,80 @@ FILE *fopen64(const char *path, const char *mode) {
   return r;
 }
 
+/* glibc before 2.33 exports none of stat, lstat, fstatat or their 64-bit
+   forms, and before 2.28 no statx: its headers turned the calls into the
+   __xstat family. A program that looks a call up by name, as Rust's std does
+   statx, still finds the hook, which then has no next definition. These take
+   the legacy entry point with the layout version of the headers the tracer
+   was built against, which are no newer than the glibc it runs on, or fail as
+   a call the kernel does not know. */
+int __xstat(int ver, const char *path, struct stat *st);
+int __xstat64(int ver, const char *path, struct stat64 *st);
+int __lxstat(int ver, const char *path, struct stat *st);
+int __lxstat64(int ver, const char *path, struct stat64 *st);
+int __fxstatat(int ver, int dirfd, const char *path, struct stat *st, int flags);
+int __fxstatat64(int ver, int dirfd, const char *path, struct stat64 *st, int flags);
+
+#ifdef _STAT_VER
+#define LEGACY_STAT(sym, ...)                                \
+  do {                                                       \
+    __typeof__(&sym) legacy = NEXT(sym);                     \
+    if (legacy != NULL) return legacy(_STAT_VER, __VA_ARGS__); \
+  } while (0)
+#else
+#define LEGACY_STAT(sym, ...) do {} while (0)
+#endif
+
+static int next_stat(const char *path, struct stat *st) {
+  __typeof__(&stat) real = NEXT(stat);
+  if (real != NULL) return real(path, st);
+  LEGACY_STAT(__xstat, path, st);
+  errno = ENOSYS;
+  return -1;
+}
+
+static int next_lstat(const char *path, struct stat *st) {
+  __typeof__(&lstat) real = NEXT(lstat);
+  if (real != NULL) return real(path, st);
+  LEGACY_STAT(__lxstat, path, st);
+  errno = ENOSYS;
+  return -1;
+}
+
+static int next_stat64(const char *path, struct stat64 *st) {
+  __typeof__(&stat64) real = NEXT(stat64);
+  if (real != NULL) return real(path, st);
+  LEGACY_STAT(__xstat64, path, st);
+  errno = ENOSYS;
+  return -1;
+}
+
+static int next_lstat64(const char *path, struct stat64 *st) {
+  __typeof__(&lstat64) real = NEXT(lstat64);
+  if (real != NULL) return real(path, st);
+  LEGACY_STAT(__lxstat64, path, st);
+  errno = ENOSYS;
+  return -1;
+}
+
+static int next_fstatat(int dirfd, const char *path, struct stat *st, int flags) {
+  __typeof__(&fstatat) real = NEXT(fstatat);
+  if (real != NULL) return real(dirfd, path, st, flags);
+  LEGACY_STAT(__fxstatat, dirfd, path, st, flags);
+  errno = ENOSYS;
+  return -1;
+}
+
+static int next_fstatat64(int dirfd, const char *path, struct stat64 *st, int flags) {
+  __typeof__(&fstatat64) real = NEXT(fstatat64);
+  if (real != NULL) return real(dirfd, path, st, flags);
+  LEGACY_STAT(__fxstatat64, dirfd, path, st, flags);
+  errno = ENOSYS;
+  return -1;
+}
+
 int stat(const char *path, struct stat *st) {
-  int r = NEXT(stat)(path, st);
+  int r = next_stat(path, st);
   int saved = errno;
   emit_result(path, r != 0, saved);
   errno = saved;
@@ -1001,7 +1073,7 @@ int stat(const char *path, struct stat *st) {
 }
 
 int lstat(const char *path, struct stat *st) {
-  int r = NEXT(lstat)(path, st);
+  int r = next_lstat(path, st);
   int saved = errno;
   emit_result(path, r != 0, saved);
   errno = saved;
@@ -1044,10 +1116,10 @@ int faccessat(int dirfd, const char *path, int mode, int flags) {
 }
 
 int fstatat(int dirfd, const char *path, struct stat *st, int flags) {
-  if (stats_descriptor(path, flags)) return NEXT(fstatat)(dirfd, path, st, flags);
+  if (stats_descriptor(path, flags)) return next_fstatat(dirfd, path, st, flags);
   struct at_path at;
   at_path_begin(&at, dirfd, path);
-  int r = NEXT(fstatat)(dirfd, path, st, flags);
+  int r = next_fstatat(dirfd, path, st, flags);
   int saved = errno;
   emit_at_result(&at, path, r != 0, saved, 0);
   errno = saved;
@@ -1071,7 +1143,7 @@ ssize_t readlink(const char *path, char *buf, size_t n) {
 }
 
 int stat64(const char *path, struct stat64 *st) {
-  int r = NEXT(stat64)(path, st);
+  int r = next_stat64(path, st);
   int saved = errno;
   emit_result(path, r != 0, saved);
   errno = saved;
@@ -1079,7 +1151,7 @@ int stat64(const char *path, struct stat64 *st) {
 }
 
 int lstat64(const char *path, struct stat64 *st) {
-  int r = NEXT(lstat64)(path, st);
+  int r = next_lstat64(path, st);
   int saved = errno;
   emit_result(path, r != 0, saved);
   errno = saved;
@@ -1087,10 +1159,10 @@ int lstat64(const char *path, struct stat64 *st) {
 }
 
 int fstatat64(int dirfd, const char *path, struct stat64 *st, int flags) {
-  if (stats_descriptor(path, flags)) return NEXT(fstatat64)(dirfd, path, st, flags);
+  if (stats_descriptor(path, flags)) return next_fstatat64(dirfd, path, st, flags);
   struct at_path at;
   at_path_begin(&at, dirfd, path);
-  int r = NEXT(fstatat64)(dirfd, path, st, flags);
+  int r = next_fstatat64(dirfd, path, st, flags);
   int saved = errno;
   emit_at_result(&at, path, r != 0, saved, 0);
   errno = saved;
@@ -1098,13 +1170,20 @@ int fstatat64(int dirfd, const char *path, struct stat64 *st, int flags) {
 }
 
 /* statx is what newer libstdc++ and LLVM reach for. Forward-declared, so the
-   hook builds against a glibc whose headers predate it (2.28) too. */
+   hook builds against a glibc whose headers predate it (2.28) too. Under such
+   a glibc it fails as an old kernel's statx does, which sends Rust's std back
+   to stat64, whose call reaches the __xstat64 hook below. */
 struct statx;
 int statx(int dirfd, const char *path, int flags, unsigned int mask, struct statx *st) {
-  if (stats_descriptor(path, flags)) return NEXT(statx)(dirfd, path, flags, mask, st);
+  __typeof__(&statx) real = NEXT(statx);
+  if (real == NULL) {
+    errno = ENOSYS;
+    return -1;
+  }
+  if (stats_descriptor(path, flags)) return real(dirfd, path, flags, mask, st);
   struct at_path at;
   at_path_begin(&at, dirfd, path);
-  int r = NEXT(statx)(dirfd, path, flags, mask, st);
+  int r = real(dirfd, path, flags, mask, st);
   int saved = errno;
   emit_at_result(&at, path, r != 0, saved, 0);
   errno = saved;
@@ -1116,7 +1195,7 @@ int statx(int dirfd, const char *path, int flags, unsigned int mask, struct stat
    version first. */
 int __xstat(int ver, const char *path, struct stat *st) {
   (void)ver;
-  int r = NEXT(__xstat) != NULL ? NEXT(__xstat)(ver, path, st) : NEXT(stat)(path, st);
+  int r = NEXT(__xstat) != NULL ? NEXT(__xstat)(ver, path, st) : next_stat(path, st);
   int saved = errno;
   emit_result(path, r != 0, saved);
   errno = saved;
@@ -1125,7 +1204,7 @@ int __xstat(int ver, const char *path, struct stat *st) {
 
 int __xstat64(int ver, const char *path, struct stat64 *st) {
   (void)ver;
-  int r = NEXT(__xstat64) != NULL ? NEXT(__xstat64)(ver, path, st) : NEXT(stat64)(path, st);
+  int r = NEXT(__xstat64) != NULL ? NEXT(__xstat64)(ver, path, st) : next_stat64(path, st);
   int saved = errno;
   emit_result(path, r != 0, saved);
   errno = saved;
@@ -1134,7 +1213,7 @@ int __xstat64(int ver, const char *path, struct stat64 *st) {
 
 int __lxstat(int ver, const char *path, struct stat *st) {
   (void)ver;
-  int r = NEXT(__lxstat) != NULL ? NEXT(__lxstat)(ver, path, st) : NEXT(lstat)(path, st);
+  int r = NEXT(__lxstat) != NULL ? NEXT(__lxstat)(ver, path, st) : next_lstat(path, st);
   int saved = errno;
   emit_result(path, r != 0, saved);
   errno = saved;
@@ -1143,7 +1222,7 @@ int __lxstat(int ver, const char *path, struct stat *st) {
 
 int __lxstat64(int ver, const char *path, struct stat64 *st) {
   (void)ver;
-  int r = NEXT(__lxstat64) != NULL ? NEXT(__lxstat64)(ver, path, st) : NEXT(lstat64)(path, st);
+  int r = NEXT(__lxstat64) != NULL ? NEXT(__lxstat64)(ver, path, st) : next_lstat64(path, st);
   int saved = errno;
   emit_result(path, r != 0, saved);
   errno = saved;

@@ -4627,6 +4627,107 @@ check "a lost record after unsetenv still marks the trace incomplete" \
 check "the tracer exports openat2 whatever glibc it was built against" \
   "$(nm -D --defined-only "$TOP/bin/vcache-fstrace.so" | grep -cw openat2)" "1"
 
+# glibc 2.17 has no statx, and before 2.33 no stat, lstat, fstatat or their
+# 64-bit forms. Rust's std looks statx up by name and falls back to a raw
+# syscall when it is missing, but under the tracer it finds the hook, which has
+# no next definition to call: every mold link in CentOS 7 died calling address
+# 0. An auditor makes libc's definitions invisible to dlsym, as on that glibc;
+# each hook must then fail as an unknown call or reach the legacy entry point.
+mkdir -p "$WORK/tracer-old-glibc"
+cat > "$WORK/tracer-old-glibc/hide.c" <<'EOF'
+#define _GNU_SOURCE
+#include <link.h>
+#include <stdint.h>
+#include <string.h>
+static const char *const hidden[] = {"statx", "stat", "lstat", "stat64", "lstat64",
+                                     "fstatat", "fstatat64", "openat2"};
+unsigned int la_version(unsigned int version) { (void)version; return LAV_CURRENT; }
+unsigned int la_objopen(struct link_map *map, Lmid_t lmid, uintptr_t *cookie) {
+  (void)lmid;
+  const char *base = strrchr(map->l_name, '/');
+  *cookie = base != NULL && strncmp(base + 1, "libc.so", 7) == 0;
+  return *cookie ? LA_FLG_BINDTO : 0;
+}
+/* Only lookups by name are hidden; the program's own calls still bind. */
+static uintptr_t bind(uintptr_t value, const uintptr_t *defcook, const unsigned int *flags,
+                      const char *name) {
+  if (*defcook && (*flags & LA_SYMB_DLSYM)) {
+    for (size_t i = 0; i < sizeof hidden / sizeof hidden[0]; ++i) {
+      if (strcmp(name, hidden[i]) == 0) return 0;
+    }
+  }
+  return value;
+}
+uintptr_t la_symbind64(Elf64_Sym *sym, unsigned int ndx, uintptr_t *refcook,
+                       uintptr_t *defcook, unsigned int *flags, const char *name) {
+  (void)ndx; (void)refcook;
+  return bind(sym->st_value, defcook, flags, name);
+}
+uintptr_t la_symbind32(Elf32_Sym *sym, unsigned int ndx, uintptr_t *refcook,
+                       uintptr_t *defcook, unsigned int *flags, const char *name) {
+  (void)ndx; (void)refcook;
+  return bind(sym->st_value, defcook, flags, name);
+}
+EOF
+cat > "$WORK/tracer-old-glibc/probe.c" <<'EOF'
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/stat.h>
+typedef int (*statx_fn)(int, const char *, int, unsigned int, void *);
+typedef int (*stat_fn)(const char *, void *);
+typedef int (*fstatat_fn)(int, const char *, void *, int);
+typedef int (*openat2_fn)(int, const char *, const void *, size_t);
+int main(int argc, char **argv) {
+  if (argc != 2) return 2;
+  const char *name = argv[1];
+  void *found = dlsym(RTLD_DEFAULT, name);
+  if (found == NULL) { puts("absent"); return 0; }
+  union { struct stat64 st; char statx_buf[256]; } buf;
+  unsigned long long how[3] = {O_RDONLY, 0, 0};
+  int r;
+  errno = 0;
+  if (strcmp(name, "statx") == 0) {
+    r = ((statx_fn)found)(AT_FDCWD, "/", 0, 0xfff, &buf);
+  } else if (strcmp(name, "fstatat") == 0 || strcmp(name, "fstatat64") == 0) {
+    r = ((fstatat_fn)found)(AT_FDCWD, "/", &buf, 0);
+  } else if (strcmp(name, "openat2") == 0) {
+    r = ((openat2_fn)found)(AT_FDCWD, "/", how, sizeof how);
+  } else {
+    r = ((stat_fn)found)("/", &buf);
+  }
+  puts(r >= 0 ? "ok" : errno == ENOSYS ? "ENOSYS" : strerror(errno));
+  return 0;
+}
+EOF
+gcc -std=c11 -O2 -fPIC -shared -o "$WORK/tracer-old-glibc/hide.so" "$WORK/tracer-old-glibc/hide.c"
+gcc -std=c11 "$WORK/tracer-old-glibc/probe.c" -o "$WORK/tracer-old-glibc/probe" -ldl
+old_glibc_probe() {  # $1 = symbol; prints what its call returned, or how it died
+  local out
+  out=$(cd "$WORK/tracer-old-glibc" && VCACHE_TRACE_LOG="$WORK/tracer-old-glibc/trace" \
+    LD_AUDIT="$WORK/tracer-old-glibc/hide.so" LD_PRELOAD="$TOP/bin/vcache-fstrace.so" \
+    ./probe "$1" 2>/dev/null)
+  local rc=$?
+  if [[ $rc != 0 ]]; then echo "died $rc"; else echo "$out"; fi
+}
+if [[ "$(cd "$WORK/tracer-old-glibc" && LD_AUDIT="$WORK/tracer-old-glibc/hide.so" \
+         ./probe statx 2>/dev/null)" != absent ]]; then
+  skipped "a hook whose libc symbol is missing: LD_AUDIT cannot hide one here"
+else
+  check "statx found by name fails as an old kernel's does when libc has none" \
+    "$(old_glibc_probe statx)" "ENOSYS"
+  check "openat2 likewise" "$(old_glibc_probe openat2)" "ENOSYS"
+  for name in stat lstat stat64 lstat64 fstatat fstatat64; do
+    result=$(old_glibc_probe "$name")
+    check "$name found by name reaches __xstat or fails when libc has no $name" \
+      "$([[ $result == ok || $result == ENOSYS ]] && echo survives || echo "$result")" \
+      "survives"
+  done
+fi
+
 # A record goes out in one write: finishing a short write with a second one can
 # land after another process's record and tear both. A regular file cannot be
 # made to take a short write on demand (past `ulimit -f` the retry fails too),
