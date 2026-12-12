@@ -6976,6 +6976,38 @@ if command -v clang >/dev/null 2>&1; then
   ) && ok "clang parent-directory probes" || bad "clang parent-directory probes"
 fi
 
+# A probe below a missing directory spelled through "..", as gcc spells its own
+# C++ include directories, is stored as that directory: one lstat on a lookup
+# instead of one per header the compile looked for there.
+for cc in gcc clang; do
+  if ! command -v "$cc" >/dev/null 2>&1; then
+    skipped "$cc: not installed"
+    continue
+  fi
+  reset_cache
+  dd="$WORK/mf-dotdot-walk-$cc"
+  mkdir -p "$dd/inc" "$dd/first" "$dd/second/deep"
+  printf '#define V 2\n' > "$dd/second/deep/h.h"
+  printf '#include <deep/h.h>\nint v = V;\n' > "$dd/main.c"
+  mf_dotdot() {  # $1 log
+    ( cd "$dd" && VCACHE_MAP_CWD=0 VCACHE_LOG="$1" \
+        "$VCACHE" "$cc" -O2 -I inc/../first -I second -c main.c -o m.o ) 2>/dev/null
+  }
+  l=$(mf_log "dotdot-$cc-1"); mf_dotdot "$l"
+  check "$cc: a state is recorded through an include directory spelled with .." \
+    "$(grep -c 'cxx manifest: recorded from the trace' "$l")" "1"
+  l=$(mf_log "dotdot-$cc-2"); mf_dotdot "$l"
+  check "$cc: and serves the next compile" "$(grep -c 'preprocessor skipped' "$l")" "1"
+  mkdir "$dd/first/deep"
+  printf '#define V 1\n' > "$dd/first/deep/h.h"
+  l=$(mf_log "dotdot-$cc-3"); mf_dotdot "$l"
+  ( cd "$dd" && "$cc" -O2 -I inc/../first -I second -c main.c -o plain.o ) 2>/dev/null
+  check "$cc: the state checks the missing directory below .., not each header in it" \
+    "$(grep -c 'rejected: .*inc/\.\./first/deep exists now' "$l")" "1"
+  check "$cc: and the object uses the header created there" \
+    "$(cmp -s "$dd/m.o" "$dd/plain.o" && echo same)" "same"
+done
+
 # Absent paths are canonicalised through the roots as files are, so a tree at
 # another path hits a state another recorded, and checks its own include path.
 reset_cache

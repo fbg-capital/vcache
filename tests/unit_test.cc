@@ -6991,10 +6991,16 @@ void TestCxxManifestTrace() {
     core::AddCxxTraceInputs(trace, with_roots, dir + "/proj", started_ns, memo_dir, &recorded);
     return recorded;
   };
+  // proj/link/.. is elsewhere, not proj: a lexical walk would name proj/sib.
+  util::MakeDirs(dir + "/elsewhere/deep");
+  std::error_code walk_link_error;
+  fs::create_directory_symlink(dir + "/elsewhere/deep", dir + "/proj/link", walk_link_error);
+  Check(!walk_link_error, "a symlinked directory for the walk through ..");
   const core::RecordedInputs added =
       add({dir + "/proj/a.cc", dir + "/proj/inc", dir + "/proj/opt.h", dir + "/proj/stamp.h"},
           {dir + "/proj/first/bits/c.h", dir + "/proj/first/h.h", dir + "/proj/first/../h2.h",
-           dir + "/proj/inc/none.h", "/opt/rh"},
+           dir + "/proj/inc/none.h", dir + "/proj/inc/../gen/x/h.h",
+           dir + "/proj/link/../sib/s.h", "/opt/rh"},
           {}, later_ns, roots);
   Check(added.declined.empty(), "a trace's extras are recorded");
   Check(added.files.size() == 3 && added.files[1].first == "/vcache/proj/opt.h" &&
@@ -7003,9 +7009,10 @@ void TestCxxManifestTrace() {
         "a file the depfile named is not added twice, a directory not at all, and a time "
         "macro in one the preprocessor did not read declines nothing");
   CheckEq(util::Join(added.absent, " "),
-          "/opt/rh /vcache/proj/first /vcache/proj/first/../h2.h /vcache/proj/inc/none.h",
+          "/opt/rh /vcache/proj/first /vcache/proj/inc/../gen /vcache/proj/inc/none.h "
+          "/vcache/proj/link/../sib",
           "absent paths are canonical and sorted, each the highest missing directory above "
-          "it, except through ..");
+          "it, the walk dropping only trailing components, so .. stays as spelled");
   const core::RootMap out_root = MakeRoots({dir + "/proj=proj", dir + "/no-out/gen=gen"});
   CheckEq(
       util::Join(add({}, {dir + "/no-out/gen/include/h.h"}, {}, later_ns, out_root).absent, " "),
