@@ -122,13 +122,21 @@ std::optional<DepFile> ParseDepFile(const std::string& text) {
   return out;
 }
 
-std::string RenderDepFile(const DepFile& dep) {
+namespace {
+
+// `rule_targets`, when given, replaces the targets of every rule with
+// prerequisites.
+std::string Render(const DepFile& dep, const std::string_view* rule_targets) {
   std::string out;
   for (const DepRule& rule : dep.rules) {
     if (rule.targets.empty()) continue;
-    for (size_t i = 0; i < rule.targets.size(); ++i) {
-      if (i != 0) out.push_back(' ');
-      out.append(Escape(rule.targets[i]));
+    if (rule_targets != nullptr && !rule.prerequisites.empty()) {
+      out.append(*rule_targets);
+    } else {
+      for (size_t i = 0; i < rule.targets.size(); ++i) {
+        if (i != 0) out.push_back(' ');
+        out.append(Escape(rule.targets[i]));
+      }
     }
     out.push_back(':');
     // One line per rule, with no backslash-newline continuations.
@@ -157,6 +165,14 @@ std::string RenderDepFile(const DepFile& dep) {
     out.push_back('\n');
   }
   return out;
+}
+
+}  // namespace
+
+std::string RenderDepFile(const DepFile& dep) { return Render(dep, nullptr); }
+
+std::string RenderDepFileWithTargets(const DepFile& dep, std::string_view rule_targets) {
+  return Render(dep, &rule_targets);
 }
 
 void RemapDepFile(DepFile* dep, const RootMap& roots, MapDirection direction,

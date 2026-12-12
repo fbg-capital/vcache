@@ -70,10 +70,15 @@ Deliberately excluded, and why each matters:
 - **Local root paths.** `RootMap::Fingerprint()` emits only canonical targets.
   This was an actual bug during development: including local paths made every
   cross-directory lookup miss even though everything else was correct.
-- **The dependency file's path**, however it is spelled. `-MF`, `-MT`, and the
-  `-Wp,-MMD,<file>` form kbuild uses all name a side output rather than change
-  the object, so the path stays out of the key and the file is stored beside the
-  object with its own paths canonicalised.
+- **The dependency file's path and its rule's targets**, however they are
+  spelled. `-MF`, `-MT`, `-MQ` and the `-Wp,-MMD,<file>` form kbuild uses all
+  shape a side output rather than change the object, so they stay out of the
+  key and the file is stored beside the object with its own paths
+  canonicalised. A hit writes this compile's targets into the rule: the `-MT`
+  and `-MQ` values in command-line order, `-MQ`'s quoted as make needs, or the
+  `-o` path when neither is given. CMake passes `-MT <object>` on every
+  compile, so keying the target would compile a source once for every target
+  that builds it. `-MP` changes which rules the file holds and stays in the key.
 
 Where the preprocessed text stops standing in for the compilation, vcache
 declines rather than guesses. `.incbin` is the case that matters in practice: it

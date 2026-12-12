@@ -138,7 +138,7 @@ std::vector<std::string> CxxManifestKeyArgs(const args::CompilerArgs& parsed,
     out.push_back(CanonicalizeArg(arg, roots));
   }
   // key_args adds what base_args leaves out and the output still depends on:
-  // the -MT/-MQ target, -MP and the language.
+  // -MP and the language.
   out.push_back("--vcache-key-args");
   for (const std::string& arg : parsed.key_args) out.push_back(roots.Canonicalize(arg));
   return out;

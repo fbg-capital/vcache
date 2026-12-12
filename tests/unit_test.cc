@@ -796,6 +796,14 @@ void TestDepFile() {
   Check(!core::ParseDepFile("this is not a makefile rule").has_value(),
         "rejects input with no rule");
 
+  // A hit replays another build's depfile under this build's -MT/-MQ targets,
+  // which are Makefile text already: `$(OUT)` must reach make as written.
+  if (mp) {
+    CheckEq(core::RenderDepFileWithTargets(*mp, "$(OUT)/a.o b\\ c.o"),
+            "$(OUT)/a.o b\\ c.o: a.c b.h\nb.h:\n",
+            "the targets replace the main rule's verbatim and -MP phony rules keep theirs");
+  }
+
   // Canonicalise then localise must be the identity.
   core::RootMap roots = MakeRoots({"/home/u/proj=proj"});
   auto rt = core::ParseDepFile("/home/u/proj/a.o: /home/u/proj/src/a.cc /usr/include/x.h\n");
@@ -4094,6 +4102,32 @@ void TestCompilerArgs() {
   auto mt = args::Parse({"g++", "-c", "-MD", "-MT", "custom", "f.cc", "-o", "f.o"});
   Check(mt.dep_target_explicit, "detects an explicit -MT");
 
+  // The targets reach the depfile alone, so they stay out of the key, and a hit
+  // writes them as the compiler would: -MT as given, -MQ quoted for make, in
+  // command-line order.
+  {
+    const auto targets = args::Parse(
+        {"g++", "-c", "-MD", "-MT", "a$(V) b", "-MQ", "$(OUT)/q #1.o", "-MQ", "p\\ q\\\\\tr",
+         "-MTjoined.o", "-MQjoined $.o", "-MP", "f.cc", "-o", "f.o"});
+    CheckEq(util::Join(targets.dep_targets, "|"),
+            "a$(V) b|$$(OUT)/q\\ \\#1.o|p\\\\\\ q\\\\\\\\\\\tr|joined.o|joined\\ $$.o",
+            "-MT and -MQ targets are kept in order, -MQ quoted");
+    bool keyed_target = false;
+    bool keyed_mp = false;
+    for (const std::string& arg : targets.key_args) {
+      if (util::StartsWith(arg, "-MT") || util::StartsWith(arg, "-MQ") ||
+          arg.find("joined") != std::string::npos || arg.find("$(") != std::string::npos) {
+        keyed_target = true;
+      }
+      if (arg == "-MP") keyed_mp = true;
+    }
+    Check(!keyed_target, "no -MT/-MQ flag or target is in the key");
+    Check(keyed_mp, "-MP, which changes the depfile's rules, is");
+    CheckEq(util::Join(targets.dep_args, " "),
+            "-MD -MT a$(V) b -MQ $(OUT)/q #1.o -MQ p\\ q\\\\\tr -MTjoined.o -MQjoined $.o -MP",
+            "the real compile still gets the targets as typed");
+  }
+
   // Dependency flags must not reach the preprocessing command: gcc rejects -MP
   // or -MF unless -M/-MM is also present, which would fail every -E run.
   auto full_deps =
@@ -4133,8 +4167,9 @@ void TestCompilerArgs() {
     for (const std::string& arg : wp_mt.key_args) {
       if (arg == "/abs/b/f.o") keyed_target = true;
     }
-    Check(keyed_target,
-          "the -Wp, target is keyed, since it is written into the depfile");
+    Check(!keyed_target, "the -Wp, target stays out of the key, as -MT's does");
+    CheckEq(util::Join(wp_mt.dep_targets, " "), "/abs/b/f.o",
+            "and is written into the depfile on a hit");
 
     // Anything inside a -Wp, that is not a dependency option is left exactly
     // as it was, because it may well affect the generated code.
@@ -7007,9 +7042,11 @@ void TestCxxManifest() {
   CheckEq(key_args({"g++", "-MD", "-MF", "a.d", "-c", "a.cc"}),
           key_args({"g++", "-MD", "-MF", "b.d", "-c", "a.cc"}),
           "the depfile path is not key material");
-  Check(key_args({"g++", "-MD", "-MT", "x.o", "-c", "a.cc"}) !=
-            key_args({"g++", "-MD", "-MT", "y.o", "-c", "a.cc"}),
-        "the depfile target is key material");
+  CheckEq(key_args({"g++", "-MD", "-MT", "x.o", "-c", "a.cc"}),
+          key_args({"g++", "-MD", "-MQ", "y.o", "-MT", "z.o", "-c", "a.cc"}),
+          "the depfile targets are not key material");
+  Check(key_args({"g++", "-MD", "-MP", "-c", "a.cc"}) != key_args({"g++", "-MD", "-c", "a.cc"}),
+        "-MP, which adds rules to the depfile, is key material");
   Check(key_args({"g++", "-c", "a.cc"}) != key_args({"g++", "-S", "a.cc"}),
         "-c and -S are told apart");
   CheckEq(key_args({"g++", "-c", "a.cc", "-L/opt/lib"}), key_args({"g++", "-c", "a.cc"}),
