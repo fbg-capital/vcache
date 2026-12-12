@@ -436,10 +436,11 @@ carries that licence text verbatim:
 | BLAKE3 1.5.4 | Apache 2.0 with LLVM exception | [third-party/blake3/LICENSE_A2](third-party/blake3/LICENSE_A2) |
 | toml++ 3.4.0 | MIT | [third-party/tomlplusplus/LICENSE](third-party/tomlplusplus/LICENSE) |
 | Boost 1.86.0 subset | Boost Software License 1.0 | [third-party/boost/LICENSE](third-party/boost/LICENSE) |
+| zstd 1.5.7 library subset | BSD 3-clause | [third-party/zstd/LICENSE](third-party/zstd/LICENSE) |
 | curl 8.14.1 `curl.h` subset | curl licence | [third-party/curl/COPYING](third-party/curl/COPYING) |
 | gperftools 2.16 | BSD 3-clause | fetched at build time, not committed; licence ships in the tarball |
 
-All five are permissive and impose no term Apache 2.0 does not already
+All six are permissive and impose no term Apache 2.0 does not already
 accommodate, which is what the combination requires: their notice-retention
 obligations sit comfortably inside Apache 2.0's own attribution rules, and the
 combined binary ships under Apache 2.0 with the vendored notices intact.

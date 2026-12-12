@@ -69,6 +69,7 @@ endif
 endif
 
 BLAKE3_DIR  := $(TP)/blake3
+ZSTD_DIR    := $(TP)/zstd
 TOMLPP_INC  := $(TP)/tomlplusplus
 # gperftools splits its shared internals (spinlock, sysinfo, logging) into a
 # second archive, so both are needed and tcmalloc must come first.
@@ -121,7 +122,7 @@ endif
 # initializers, so a C++20 designated-initializer list that omits a field is
 # correct by construction and the warning is pure noise.
 WARN     := -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers
-INCLUDES := -I$(SRC) -I$(BOOST_INC) -I$(BLAKE3_DIR) -I$(TOMLPP_INC) $(CURL_CFLAGS)
+INCLUDES := -I$(SRC) -I$(BOOST_INC) -I$(BLAKE3_DIR) -I$(ZSTD_DIR) -I$(TOMLPP_INC) $(CURL_CFLAGS)
 
 # ---- capability probes ------------------------------------------------------
 #
@@ -212,7 +213,7 @@ PROBE_CLEANUP := $(shell rm -f $(PROBE_SRC))
 
 CXXFLAGS := -std=c++20 $(OPT) $(LTO) $(SECTIONS) $(DEBUG_FMT) $(WARN) $(INCLUDES) \
             -pthread -DTOML_EXCEPTIONS=0 -fno-strict-aliasing
-# Only third-party C (BLAKE3) is compiled with these.
+# Only third-party C (BLAKE3, zstd) is compiled with these.
 CFLAGS   := -std=c11 $(OPT) $(LTO) $(SECTIONS) $(DEBUG_FMT) $(WARN) -I$(BLAKE3_DIR) \
             $(BLAKE3_DEFS)
 # The BLAKE3 kernels are hand-written assembly: no optimisation or LTO applies,
@@ -317,10 +318,19 @@ MAIN_OBJ    := $(patsubst $(TOP)/%.cc,$(OBJDIR)/%.o,$(MAIN_SRC))
 BLAKE3_OBJS := $(patsubst $(TP)/%.c,$(OBJDIR)/tp/%.o,$(BLAKE3_C)) \
                $(patsubst $(TP)/%.S,$(OBJDIR)/tp/%.o,$(BLAKE3_S))
 
+# zstd compresses cache entries. Every vendored source is built; the x86-64
+# Huffman decoder in assembly is not vendored (third-party/zstd/PROVENANCE.md),
+# so the C decoder is selected on every target. ZSTD_TRACE=0 leaves out the
+# weak tracing hooks, which nothing here defines.
+ZSTD_C    := $(wildcard $(ZSTD_DIR)/common/*.c $(ZSTD_DIR)/compress/*.c \
+                        $(ZSTD_DIR)/decompress/*.c)
+ZSTD_OBJS := $(patsubst $(TP)/%.c,$(OBJDIR)/tp/%.o,$(ZSTD_C))
+$(ZSTD_OBJS): CFLAGS += -DZSTD_DISABLE_ASM -DZSTD_TRACE=0
+
 TEST_SRCS := $(filter-out $(TOP)/tests/vcache_test_alloc.cc,$(wildcard $(TOP)/tests/*.cc))
 TEST_OBJS := $(patsubst $(TOP)/%.cc,$(OBJDIR)/%.o,$(TEST_SRCS))
 
-ALL_OBJS := $(VCACHE_OBJS) $(MAIN_OBJ) $(BLAKE3_OBJS) $(TEST_OBJS)
+ALL_OBJS := $(VCACHE_OBJS) $(MAIN_OBJ) $(BLAKE3_OBJS) $(ZSTD_OBJS) $(TEST_OBJS)
 DEPS     := $(ALL_OBJS:.o=.d)
 
 # ---- targets ----------------------------------------------------------------
@@ -343,11 +353,11 @@ deps:
 boost-subset:
 	@$(TP)/regen-boost-subset.sh $(CXX)
 
-$(BINDIR)/vcache: $(VCACHE_OBJS) $(MAIN_OBJ) $(BLAKE3_OBJS)
+$(BINDIR)/vcache: $(VCACHE_OBJS) $(MAIN_OBJ) $(BLAKE3_OBJS) $(ZSTD_OBJS)
 	@mkdir -p $(BINDIR)
 	$(CXX) $(LDFLAGS) -o $@ $^ $(LDLIBS)
 
-$(BINDIR)/vcache_test: $(VCACHE_OBJS) $(BLAKE3_OBJS) $(TEST_OBJS)
+$(BINDIR)/vcache_test: $(VCACHE_OBJS) $(BLAKE3_OBJS) $(ZSTD_OBJS) $(TEST_OBJS)
 	@mkdir -p $(BINDIR)
 	$(CXX) $(LDFLAGS) -o $@ $^ $(LDLIBS)
 

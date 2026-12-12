@@ -210,8 +210,10 @@ reset_cache() { rm -rf "$VCACHE_DIR"; }
 # directories, which the "??" pattern picks out from the cache directory's other
 # contents: stats, compilers/ and native/.
 disk_entries() {
-  find "$VCACHE_DIR" -mindepth 2 -maxdepth 2 -type f -path "$VCACHE_DIR/??/*" \
-    2>/dev/null | wc -l | tr -d ' '
+  shard_files | wc -l | tr -d ' '
+}
+shard_files() {
+  find "$VCACHE_DIR" -mindepth 2 -maxdepth 2 -type f -path "$VCACHE_DIR/??/*" 2>/dev/null
 }
 
 # True if the compiler accepts every flag given. gcc has options clang does not
@@ -955,12 +957,13 @@ else
 fi
 
 # --------------------------------------------------------------------------
-section "9h. Outputs are written without fsync; entries keep theirs"
+section "9h. Outputs and entries are written without fsync"
 
 # Flushing an output before its rename was half the cost of restoring a large
 # one under parallel load, and buys nothing the compiler's own write has: rustc
-# and gcc do not fsync. A cache entry still must, since a torn entry is served.
-# A preload shim records the file behind every fsync.
+# and gcc do not fsync. An entry is not flushed either: one a crash tore fails
+# its checksum and is a miss (9h2). A preload shim records the file behind
+# every fsync.
 if [[ "$(uname)" != Linux ]]; then
   skipped "the fsync shim reads /proc/self/fd"
 else
@@ -1001,6 +1004,13 @@ FSYNCEOF
   fsynced_under() {  # $1 = log, $2 = directory
     grep -c -F -- "$2/" "$1" 2>/dev/null || true
   }
+  # Entries and their temporaries live in the two-hex-digit shards. Memos
+  # elsewhere in the cache directory are still flushed.
+  fsynced_entries() {  # $1 = log
+    awk -v dir="$VCACHE_DIR/" \
+      'index($0, dir) == 1 && substr($0, length(dir) + 1) ~ /^[0-9a-f][0-9a-f]\//' \
+      "$1" 2>/dev/null | wc -l | tr -d ' '
+  }
   restore_log="$WORK/fsync-restore.vlog"
 
   if command -v rustc >/dev/null 2>&1; then
@@ -1017,8 +1027,8 @@ FSYNCEOF
           --emit=dep-info,link --out-dir "$WORK/$tree/out" src/lib.rs ) >/dev/null 2>&1
     done
     check "the fsync-observed rust compiles miss then hit" "$(misses) $(hits)" "1 1"
-    check "a rust miss fsyncs its entry" \
-      "$([[ $(fsynced_under "$WORK/fsync-rs-a.fsync" "$VCACHE_DIR") -gt 0 ]] && echo yes)" "yes"
+    check "a rust miss stores its entry without fsync" \
+      "$(fsynced_entries "$WORK/fsync-rs-a.fsync")" "0"
     check "a rust miss places its outputs without fsync" \
       "$(fsynced_under "$WORK/fsync-rs-a.fsync" "$WORK/fsync-rs-a/out")" "0"
     check "a rust hit restores its outputs without fsync" \
@@ -1045,8 +1055,8 @@ FSYNCEOF
         "$VCACHE" g++ -c -MD -MF out/lib.d -I include src/lib.cc -o out/lib.o ) >/dev/null 2>&1
   done
   check "the fsync-observed C++ compiles miss then hit" "$(misses) $(hits)" "1 1"
-  check "a C++ miss fsyncs its entry" \
-    "$([[ $(fsynced_under "$WORK/fsync-cc-a.fsync" "$VCACHE_DIR") -gt 0 ]] && echo yes)" "yes"
+  check "a C++ miss stores its entry without fsync" \
+    "$(fsynced_entries "$WORK/fsync-cc-a.fsync")" "0"
   check "a C++ hit restores its object and .d without fsync" \
     "$(fsynced_under "$WORK/fsync-cc-b.fsync" "$WORK/fsync-cc-b/out")" "0"
   check "and both are restored" \
@@ -1056,6 +1066,98 @@ FSYNCEOF
   check "and how long the hit took from lookup to placement" \
     "$(grep -cE '\] hit total [0-9]+\.[0-9]{3} ms$' "$restore_log")" "1"
 fi
+
+# --------------------------------------------------------------------------
+section "9h2. Entries are compressed, and a torn one is a miss"
+
+# A -O0 -g object is mostly DWARF, which zstd shrinks several times over, and
+# the store is read back on every hit. Without the fsync a crash can leave an
+# entry empty, short or zero-filled; the disk layer must treat that as a miss.
+make_debug_project() {  # $1 root
+  mkdir -p "$1/src"
+  {
+    for i in $(seq 1 150); do
+      printf 'struct Record%d { int id; double weight; const char* name; long tags[4]; };\n' "$i"
+      printf 'double score%d(const Record%d& r) { return r.id * r.weight + r.tags[%d]; }\n' \
+        "$i" "$i" "$((i % 4))"
+    done
+  } > "$1/src/big.cc"
+}
+compile_big() {  # $1 tree, $2 output, then env assignments
+  local tree=$1 out=$2; shift 2
+  ( cd "$WORK/$tree" && env VCACHE_ROOTS="$WORK/$tree=proj" VCACHE_CXX_MANIFEST=0 "$@" \
+      "$VCACHE" g++ -O0 -g -c src/big.cc -o "$out" ) >/dev/null 2>&1
+}
+# A compile with the manifest off stores one entry.
+only_entry() { shard_files | head -1; }
+file_size() { wc -c < "$1" | tr -d ' '; }
+
+make_debug_project "$WORK/zbig-a"
+make_debug_project "$WORK/zbig-b"
+reset_cache
+compile_big zbig-a "$WORK/zbig-a.o" VCACHE_DAEMON=off
+entry=$(only_entry)
+check "a -g compile stores one entry" "$(disk_entries)" "1"
+check "the entry is written compressed" "$(head -c 8 "$entry" 2>/dev/null)" "VCACHE03"
+object_bytes=$(file_size "$WORK/zbig-a.o")
+entry_bytes=$(file_size "$entry")
+check "the entry is under half the object's size" \
+  "$( ((entry_bytes * 2 < object_bytes)) && echo yes || echo "$entry_bytes of $object_bytes")" "yes"
+compile_big zbig-b "$WORK/zbig-b.o" VCACHE_DAEMON=off
+check "a compressed entry serves the other checkout" "$(hits)" "1"
+if cmp -s "$WORK/zbig-a.o" "$WORK/zbig-b.o"; then
+  ok "the object restored from a compressed entry is byte-identical"
+else
+  bad "the object restored from a compressed entry is byte-identical"
+fi
+
+# Each torn shape in turn: the compile misses and recompiles, a whole entry
+# replaces the torn one, and the compile after that hits again.
+torn_log="$WORK/torn.vlog"
+for shape in truncated zeroed empty; do
+  case $shape in
+    truncated)
+      python3 -c 'import os,sys; os.truncate(sys.argv[1], os.path.getsize(sys.argv[1]) // 2)' \
+        "$entry" ;;
+    zeroed)
+      python3 -c 'import os,sys; p=sys.argv[1]; open(p, "r+b").write(bytes(os.path.getsize(p)))' \
+        "$entry" ;;
+    empty) : > "$entry" ;;
+  esac
+  misses_before=$(misses); hits_before=$(hits)
+  rm -f "$torn_log" "$WORK/zbig-torn.o"
+  compile_big zbig-b "$WORK/zbig-torn.o" VCACHE_DAEMON=off VCACHE_LOG="$torn_log"
+  check "an entry left $shape is a miss, not a hit" \
+    "$(( $(misses) - misses_before )) $(( $(hits) - hits_before ))" "1 0"
+  check "an entry left $shape is logged as torn" \
+    "$(grep -c 'is torn or corrupt; treating it as a miss' "$torn_log" 2>/dev/null)" "1"
+  if cmp -s "$WORK/zbig-a.o" "$WORK/zbig-torn.o"; then
+    ok "the compile after an entry left $shape writes the right object"
+  else
+    bad "the compile after an entry left $shape writes the right object"
+  fi
+  check "the recompile replaces an entry left $shape with a whole one" \
+    "$(head -c 8 "$entry" 2>/dev/null)" "VCACHE03"
+done
+
+# The daemon stores what the client sends and serves it back unchanged.
+"$VCACHE" --stop-daemon >/dev/null 2>&1 || true
+reset_cache
+VCACHE_DAEMON_IDLE_TIMEOUT=60 "$VCACHE" --start-daemon >/dev/null
+compile_big zbig-a "$WORK/zbig-da.o" VCACHE_DAEMON=on
+check "an entry stored through the daemon is compressed" \
+  "$(head -c 8 "$(only_entry)" 2>/dev/null)" "VCACHE03"
+compile_big zbig-b "$WORK/zbig-db.o" VCACHE_DAEMON=on
+check "and serves the other checkout through the daemon" "$(hits)" "1"
+check "the daemon took the store and both lookups" \
+  "$("$VCACHE" --daemon-status 2>/dev/null |
+     awk '$1=="lookups" {l=$NF} $1=="stores" {s=$NF} END {print l, s}')" "2 1"
+if cmp -s "$WORK/zbig-a.o" "$WORK/zbig-db.o"; then
+  ok "the object restored through the daemon is byte-identical"
+else
+  bad "the object restored through the daemon is byte-identical"
+fi
+"$VCACHE" --stop-daemon >/dev/null 2>&1 || true
 
 # --------------------------------------------------------------------------
 section "9i. Rust: a miss is placed by rename"
@@ -1171,10 +1273,15 @@ else
     find "$VCACHE_DIR" -mindepth 2 -maxdepth 2 -type f -path "$VCACHE_DIR/??/*.rustout" \
       2>/dev/null | wc -l | tr -d ' '
   }
-  largest_entry_bytes() {
+  # Entries are compressed, so the size that shows an output is inline is the
+  # file's own, as its entry records it.
+  largest_inline_file_bytes() {
+    local entry
     find "$VCACHE_DIR" -mindepth 2 -maxdepth 2 -type f -path "$VCACHE_DIR/??/*" \
-      ! -name '*.rustout' -exec wc -c {} + 2>/dev/null | awk '$2 != "total" { print $1 }' |
-      sort -n | tail -1
+      ! -name '*.rustout' 2>/dev/null | while read -r entry; do
+      "$VCACHE" --test-show-entry "$(basename "$(dirname "$entry")")$(basename "$entry")" \
+        2>/dev/null | awk '$1 == "file" { print $3 }'
+    done | sort -n | tail -1
   }
   reason_count() { local n; n=$(stat_of "$1"); echo "${n:-0}"; }
   # 2 MiB of non-zero static data makes a 6 MiB rlib (object, embedded bitcode
@@ -1206,7 +1313,7 @@ else
   sidecar_compile side-a rustc dep-info,link
   check "a large rlib is stored as one sidecar" "$(misses) $(sidecar_files)" "1 1"
   check "and the entry does not carry its bytes" \
-    "$([[ $(largest_entry_bytes) -lt 1048576 ]] && echo small)" "small"
+    "$([[ $(largest_inline_file_bytes) -lt 1048576 ]] && echo small)" "small"
   stored=$(find "$VCACHE_DIR" -type f -name '*.rustout' -print -quit)
   check "the sidecar is named by the rlib's digest and holds its bytes" \
     "$(cmp -s "$stored" "$WORK/side-a/out/libbig.rlib" && echo same)" "same"
@@ -1272,7 +1379,7 @@ else
     VCACHE_S3_ENDPOINT=http://127.0.0.1:9 VCACHE_S3_PATH_STYLE=1 VCACHE_S3_REGION=us-east-1 \
     VCACHE_S3_NO_CREDENTIALS=1
   check "with S3 configured the large rlib stays inline" \
-    "$(sidecar_files) $([[ $(largest_entry_bytes) -ge 4194304 ]] && echo inline)" "0 inline"
+    "$(sidecar_files) $([[ $(largest_inline_file_bytes) -ge 4194304 ]] && echo inline)" "0 inline"
 
   # A cargo-made OUT_DIR baked into a large output, split across the scan's
   # 1 MiB reads, must keep the entry out of the store. The build still gets
@@ -2007,14 +2114,14 @@ rm -f "$COST_LOG"
 check "cost compile is a miss" "$(misses)" "1"
 
 cost_key=$(sed -n 's/.*\] key \([0-9a-f][0-9a-f]*\) for .*/\1/p' "$COST_LOG" | head -1)
-cost_entry="$VCACHE_DIR/${cost_key:0:2}/${cost_key:2}"
-cost_rss=$(grep -a -o 'max_rss_kb: [0-9][0-9]*' "$cost_entry" 2>/dev/null | head -1 | awk '{print $2}')
+cost_meta=$("$VCACHE" --test-show-entry "$cost_key" 2>/dev/null)
+cost_rss=$(grep -o 'max_rss_kb: [0-9][0-9]*' <<<"$cost_meta" | head -1 | awk '{print $2}')
 if [[ -n "${cost_rss:-}" && "$cost_rss" -gt 0 ]]; then
   ok "blob meta carries max_rss_kb > 0"
 else
   bad "blob meta carries max_rss_kb > 0 (key=${cost_key:-missing} rss=${cost_rss:-missing})"
 fi
-if grep -a -q 'wall_ms: [0-9]' "$cost_entry" 2>/dev/null; then
+if grep -q 'wall_ms: [0-9]' <<<"$cost_meta"; then
   ok "blob meta carries wall_ms"
 else
   bad "blob meta carries wall_ms"
@@ -2091,8 +2198,7 @@ EOF
   check "the rust miss did run dep-info" \
     "$(grep -c 'rust dep-info:' "$RLOG" || true)" "1"
   rkey=$(sed -n 's/.*\] rust key \([0-9a-f][0-9a-f]*\) for .*/\1/p' "$RLOG" | head -1)
-  rentry="$VCACHE_DIR/${rkey:0:2}/${rkey:2}"
-  if grep -a -q 'max_rss_kb: [0-9]' "$rentry" 2>/dev/null; then
+  if "$VCACHE" --test-show-entry "$rkey" 2>/dev/null | grep -q 'max_rss_kb: [0-9]'; then
     ok "a rustc blob meta carries max_rss_kb"
   else
     bad "a rustc blob meta carries max_rss_kb"
@@ -2202,6 +2308,10 @@ except Exception: sys.exit(1)
   # since that would otherwise destroy the only evidence -- and the disk hit
   # further down proves backfill, which is a different path entirely.
   check "the same store also wrote the local layer" "$(disk_entries)" "1"
+  s3_object=$(find "$S3DIR" -type f | head -1)
+  check "the s3 object is the compressed entry the disk holds" \
+    "$(cmp -s "$s3_object" "$(shard_files | head -1)" && echo same) $(head -c 8 "$s3_object")" \
+    "same VCACHE03"
 
   # Drop the local layer entirely: the next lookup must be served by S3.
   rm -rf "$VCACHE_DIR"
@@ -2218,6 +2328,24 @@ except Exception: sys.exit(1)
   ( cd "$WORK/checkout-b" && VCACHE_ROOTS="$WORK/checkout-b=proj" \
       "$VCACHE" g++ -g -O2 -c -I include src/lib.cc -o "$WORK/s3.o" ) 2>/dev/null
   check "backfilled entry now serves from disk" "$(hits)" "1"
+
+  # A disk entry a crash tore is a miss on that layer alone, so S3's copy
+  # answers and replaces it, rather than the build recompiling.
+  torn_entry=$(shard_files | head -1)
+  python3 -c 'import os,sys; os.truncate(sys.argv[1], os.path.getsize(sys.argv[1]) // 2)' \
+    "$torn_entry"
+  s3_hits_before=$(stat_of 'cache hit (s3)')
+  ( cd "$WORK/checkout-b" && VCACHE_ROOTS="$WORK/checkout-b=proj" \
+      "$VCACHE" g++ -g -O2 -c -I include src/lib.cc -o "$WORK/s4.o" ) 2>/dev/null
+  check "a torn disk entry falls through to s3" \
+    "$(( $(stat_of 'cache hit (s3)') - s3_hits_before )) $(misses)" "1 0"
+  check "and s3's copy replaces it on disk" \
+    "$(cmp -s "$torn_entry" "$s3_object" && echo yes)" "yes"
+  if cmp -s "$WORK/s1.o" "$WORK/s4.o"; then
+    ok "the object served past a torn disk entry is byte-identical"
+  else
+    bad "the object served past a torn disk entry is byte-identical"
+  fi
 
   # --- ttl ------------------------------------------------------------------
   #
@@ -2937,15 +3065,17 @@ except Exception: sys.exit(1)
   rewrite_key=22222222222222222222222222222222
   blocker_obj="${blocker_key:0:2}__${blocker_key:2}"
   rewrite_obj="${rewrite_key:0:2}__${rewrite_key:2}"
-  printf 'blocker' | "$VCACHE" --test-put "$blocker_key"
+  # The upload reads these back from the disk layer, which serves whole
+  # entries only.
+  printf 'blocker' | "$VCACHE" --test-put-entry "$blocker_key"
   for _ in $(seq 1 100); do
     grep -q "$blocker_obj" "$HOLD_DIR/puts.log" 2>/dev/null && break
     sleep 0.1
   done
   check "the blocker upload has reached s3 and is held there" \
     "$(grep -c "$blocker_obj" "$HOLD_DIR/puts.log" 2>/dev/null)" "1"
-  printf 'manifest-v1' | "$VCACHE" --test-put "$rewrite_key"
-  printf 'manifest-v2' | "$VCACHE" --test-put "$rewrite_key"
+  printf 'manifest-v1' | "$VCACHE" --test-put-entry "$rewrite_key"
+  printf 'manifest-v2' | "$VCACHE" --test-put-entry "$rewrite_key"
   check "a merged re-put is not a second queued upload" \
     "$(daemon_stat 'uploads queued')" "2"
   check "the merged store is one pending upload behind the blocker" \
@@ -2960,7 +3090,10 @@ except Exception: sys.exit(1)
   check "the drain completed the blocker and the merged store" \
     "$(daemon_stat 'completed')" "2"
   "$VCACHE" --stop-daemon >/dev/null
-  check "the bucket object is the second store" "$(cat "$S3DIR/$rewrite_obj" 2>/dev/null)" "manifest-v2"
+  # An entry this small is stored uncompressed, so its object is legible.
+  check "the bucket object is the second store" \
+    "$(grep -ac manifest-v2 "$S3DIR/$rewrite_obj") $(grep -ac manifest-v1 "$S3DIR/$rewrite_obj")" \
+    "1 0"
   unset VCACHE_DAEMON_UPLOAD_THREADS
   stop_s3
 

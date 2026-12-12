@@ -474,15 +474,28 @@ class use case, and mtime differs across machines for identical toolchains.
 
 ## Storage
 
-One opaque blob per key, so backends stay trivial. The blob is a sequence of
+One opaque blob per key, so backends stay trivial. The body is a sequence of
 tagged sections (object, dependency file, diagnostics, metadata, and repeated
-named files for Rust's multi-artifact output), prefixed by a BLAKE3 digest of
-the body. Unknown section kinds are skipped, so a newer vcache's entries stay
-readable.
+named files for Rust's multi-artifact output). Unknown section kinds are
+skipped, so a newer vcache's entries stay readable.
+
+The entry is a magic, a BLAKE3 digest of what follows the header, that length,
+then the body: as it is (`VCACHE02`), or as one zstd frame at level 1
+(`VCACHE03`), ccache's default. The writer compresses unless that does not
+shrink the body, and the reader takes both, so entries stored before
+compression keep serving. An older vcache reads a `VCACHE03` entry as a miss
+and rewrites it as `VCACHE02`; no cache key changed. A `-O0 -g` object
+compresses about sixfold, and compression happens in the compiling process,
+so the daemon, S3 and every disk read move the compressed bytes. Sidecar files
+(below) are not compressed: they are restored by reflink.
 
 The checksum is not paranoia: a silently corrupt object linked into a binary is
 far worse than a cache miss, and object storage plus local disk gives two
-independent opportunities for truncation.
+independent opportunities for truncation. The disk layer checks it on every
+read (`BlobIntact`), because it does not fsync what it stores: an entry a crash
+left empty, short or zero-filled is a miss on that layer, so a slower layer's
+copy answers and replaces it, the daemon does not upload it, and the next store
+replaces it otherwise.
 
 **Manifests across layers.** A plain lookup stops at the first layer that has
 the key: an entry is the same everywhere. A manifest is not. Each layer's copy
@@ -589,9 +602,9 @@ passed through. Any backend error is reported as a miss.
 ## Restoring outputs
 
 A hit writes each output to a temporary file beside it and renames it into
-place, so a reader never sees a partial file. Outputs are not fsynced; cache
-entries are. A torn entry would be served to every later build. A torn output
-is what a crash during an uncached build leaves too, because rustc and gcc do
+place, so a reader never sees a partial file. Neither outputs nor cache entries
+are fsynced; a torn entry fails its checksum and is a miss (Storage, above). A
+torn output is what a crash during an uncached build leaves too, because rustc and gcc do
 not fsync what they write either. If the machine crashes after vcache returns
 and before the output reaches disk, the file can be empty or short while
 cargo's fingerprint, which checks mtimes and not contents, still counts it

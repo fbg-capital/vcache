@@ -83,6 +83,13 @@ bool DiskStorage::Get(const std::string& key, std::string* value) {
     }
     return false;
   }
+  // Put does not fsync, so a crash can leave an entry empty, short or
+  // zero-filled. That is a miss, which lets a slower layer answer and the
+  // next store replace it; it is not a fault of the layer.
+  if (!BlobIntact(*data)) {
+    VCACHE_LOG("disk: entry " + path + " is torn or corrupt; treating it as a miss");
+    return false;
+  }
   *value = std::move(*data);
   // The mtime doubles as the LRU timestamp: relatime makes atime unreliable,
   // so refresh mtime explicitly on every hit.
@@ -99,7 +106,7 @@ bool DiskStorage::Put(const std::string& key, const std::string& value) {
     VCACHE_LOG("disk: cannot create shard directory " + shard);
     return false;
   }
-  if (!util::WriteFileAtomic(PathForKey(key), value)) {
+  if (!util::WriteFileAtomic(PathForKey(key), value, /*durable=*/false)) {
     SetError("write " + PathForKey(key) + ": " + std::strerror(errno));
     VCACHE_LOG("disk: write failed for " + PathForKey(key));
     return false;

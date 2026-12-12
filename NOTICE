@@ -13,6 +13,8 @@ licence and retain their own terms:
                         third-party/tomlplusplus/LICENSE
   Boost 1.86.0 (subset) Boost Software License 1.0
                         third-party/boost/LICENSE
+  zstd 1.5.7 (subset)   BSD 3-clause
+                        third-party/zstd/LICENSE
   curl 8.14.1 (subset)  curl licence
                         third-party/curl/COPYING
   gperftools 2.16       BSD 3-clause

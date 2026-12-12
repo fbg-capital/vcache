@@ -1535,6 +1535,81 @@ void TestBlobSidecars() {
         "and the sections around it still read");
 }
 
+// An uncompressed entry of exactly `size` bytes: the header, one object
+// section and its padding. The eviction tests budget in bytes, and the disk
+// layer serves only whole entries.
+std::string EntryOfSize(size_t size, char fill) {
+  const size_t overhead = EncodeBlobBody(EncodeSection(1, "")).size();
+  return EncodeBlobBody(EncodeSection(1, std::string(size > overhead ? size - overhead : 0, fill)));
+}
+
+void TestBlobCompression() {
+  Section("storage::Blob compression");
+
+  // DWARF-heavy objects repeat themselves at every scale; so does this.
+  std::string object;
+  for (int i = 0; object.size() < 256 * 1024; ++i) {
+    object += "DW_TAG_member name=field" + std::to_string(i % 97) + " type=int offset=" +
+              std::to_string(i % 13) + '\0';
+  }
+  storage::Blob blob;
+  blob.object = object;
+  blob.depfile = "big.o: big.cc big.h\n";
+  blob.has_depfile = true;
+  blob.files.push_back(storage::BlobFile{"big.dwo", object.substr(0, 4096), false});
+  const std::string encoded = storage::SerializeBlob(blob);
+  CheckEq(encoded.substr(0, 8), "VCACHE03", "a compressible entry is written compressed");
+  Check(encoded.size() * 4 < object.size(), "and is a fraction of its object's size");
+  storage::Blob decoded;
+  Check(storage::DeserializeBlob(encoded, &decoded), "a compressed entry round-trips");
+  Check(decoded.object == object, "its object is byte-exact");
+  CheckEq(decoded.depfile, blob.depfile, "its depfile survives");
+  Check(decoded.files.size() == 1 && decoded.files[0].name == "big.dwo" &&
+            decoded.files[0].contents == object.substr(0, 4096),
+        "its named files survive");
+  Check(storage::BlobIntact(encoded), "a whole compressed entry is intact");
+
+  // Nothing to gain: the bytes are stored as they are, in the format every
+  // earlier vcache reads.
+  storage::Blob tiny;
+  tiny.object = "x";
+  const std::string tiny_encoded = storage::SerializeBlob(tiny);
+  CheckEq(tiny_encoded.substr(0, 8), "VCACHE02", "a body compression cannot shrink stays '02'");
+  storage::Blob tiny_back;
+  Check(storage::DeserializeBlob(tiny_encoded, &tiny_back) && tiny_back.object == "x",
+        "and round-trips");
+
+  // Entries stored before compression keep serving.
+  const std::string old_entry = EncodeBlobBody(EncodeSection(1, object));
+  storage::Blob old_back;
+  Check(storage::DeserializeBlob(old_entry, &old_back) && old_back.object == object,
+        "an uncompressed entry written before compression still reads");
+  Check(storage::BlobIntact(old_entry), "and is intact");
+
+  // Every shape a crash or a bad copy leaves is rejected by both readers.
+  const auto rejected = [](const std::string& data) {
+    storage::Blob ignored;
+    return !storage::BlobIntact(data) && !storage::DeserializeBlob(data, &ignored);
+  };
+  for (const auto& [name, entry] :
+       {std::pair<std::string, std::string>{"compressed", encoded}, {"uncompressed", old_entry}}) {
+    Check(rejected(entry.substr(0, entry.size() / 2)),
+          "a truncated " + name + " entry is rejected");
+    Check(rejected(entry.substr(0, entry.size() - 1)),
+          "the " + name + " entry one byte short is rejected");
+    Check(rejected(std::string(entry.size(), '\0')),
+          "a zero-filled " + name + " entry is rejected");
+    std::string tail_zeroed = entry;
+    std::fill(tail_zeroed.begin() + static_cast<std::ptrdiff_t>(entry.size() / 2),
+              tail_zeroed.end(), '\0');
+    Check(rejected(tail_zeroed), "the " + name + " entry whose tail was never written is rejected");
+    std::string flipped = entry;
+    flipped[flipped.size() - 3] ^= 0x20;
+    Check(rejected(flipped), "the " + name + " entry with a flipped bit is rejected");
+  }
+  Check(rejected(""), "an empty entry is rejected");
+}
+
 // An in-memory layer, so the chain's fan-out and backfill rules can be checked
 // without a disk or a network. `fail` models a layer that is configured and
 // reachable but refuses the write -- an S3 PUT that times out, say.
@@ -5339,6 +5414,52 @@ void TestDiskStorageFiles() {
   }
 }
 
+void TestDiskStorageTornEntries() {
+  Section("disk storage: a torn entry is a miss");
+
+  TempCacheDir tmp;
+  storage::DiskStorage disk(tmp.path(), 1 << 20, /*read_only=*/false);
+  storage::Blob blob;
+  blob.object = std::string(64 * 1024, 'o');
+  const std::string entry = storage::SerializeBlob(blob);
+  const std::string key = KeyIn("ab", "torn");
+  const std::string path = EntryPath(tmp.path(), key);
+  Check(disk.Put(key, entry), "the entry is stored");
+  std::string got;
+  Check(disk.Get(key, &got) && got == entry, "a whole entry hits");
+
+  const std::vector<std::pair<std::string, std::string>> torn = {
+      {"an empty", ""},
+      {"a truncated", entry.substr(0, entry.size() / 2)},
+      {"a zero-filled", std::string(entry.size(), '\0')},
+      {"a tail-zeroed", entry.substr(0, entry.size() / 2) +
+                            std::string(entry.size() - entry.size() / 2, '\0')},
+  };
+  for (const auto& [name, bytes] : torn) {
+    Check(util::WriteFileAtomic(path, bytes, /*durable=*/false), name + " entry is in place");
+    got = "unchanged";
+    Check(!disk.Get(key, &got), name + " entry is a miss");
+    Check(!disk.failed(), "and not a fault of the layer: " + name + " entry");
+    CheckEq(got, "unchanged", name + " entry hands back nothing");
+  }
+  Check(disk.Put(key, entry) && disk.Get(key, &got) && got == entry,
+        "the next store replaces a torn entry");
+
+  // A disk entry a crash tore must not hide a slower layer's whole copy.
+  auto s3 = std::make_unique<FakeStorage>("s3");
+  s3->Seed(key, entry);
+  Check(util::WriteFileAtomic(path, entry.substr(0, 100), /*durable=*/false),
+        "a torn entry is back in place");
+  storage::CacheChain chain;
+  chain.AddLayer(std::make_unique<storage::DiskStorage>(tmp.path(), 1 << 20, false));
+  chain.AddLayer(std::move(s3));
+  const storage::GetResult result = chain.Get(key);
+  Check(result.hit && result.layer == "s3" && result.value == entry,
+        "a torn disk entry falls through to the next layer");
+  Check(result.errors.empty(), "without reporting the disk layer as broken");
+  CheckEq(util::ReadFile(path).value_or(""), entry, "and the slower copy replaces it on disk");
+}
+
 void TestDiskStorageEviction() {
   Section("disk storage: global eviction");
 
@@ -5346,9 +5467,10 @@ void TestDiskStorageEviction() {
   {
     TempCacheDir tmp;
     storage::DiskStorage disk(tmp.path(), 1 << 20, /*read_only=*/false);
-    Check(disk.Put("abcdef", "payload"), "Put accepts a normal key");
+    const std::string payload = EntryOfSize(256, 'p');
+    Check(disk.Put("abcdef", payload), "Put accepts a normal key");
     std::string got;
-    Check(disk.Get("abcdef", &got) && got == "payload", "Get returns what Put stored");
+    Check(disk.Get("abcdef", &got) && got == payload, "Get returns what Put stored");
     Check(util::ReadFile(tmp.path() + "/ab/cdef").has_value(),
           "the entry lands in the shard named by the first two key characters");
     Check(!disk.Put("ab", "x"), "a key too short to shard is refused");
@@ -5378,7 +5500,7 @@ void TestDiskStorageEviction() {
     TempCacheDir tmp;
     const uint64_t max_size = 8192;
     storage::DiskStorage disk(tmp.path(), max_size, /*read_only=*/false);
-    const std::string payload(1024, 'y');
+    const std::string payload = EntryOfSize(1024, 'y');
     for (int i = 0; i < 12; ++i) {
       const std::string key = KeyIn("aa", "e" + std::to_string(i));
       disk.Put(key, payload);
@@ -5407,10 +5529,10 @@ void TestDiskStorageEviction() {
     storage::DiskStorage disk(tmp.path(), max_size, /*read_only=*/false);
 
     const std::string stale = KeyIn("bb", "ancient");
-    disk.Put(stale, std::string(1024, 'z'));  // 1 KiB, under its 4 KiB share
+    disk.Put(stale, EntryOfSize(1024, 'z'));  // 1 KiB, under its 4 KiB share
     Age(EntryPath(tmp.path(), stale), 10000);
 
-    const std::string chunk(16 * 1024, 'z');
+    const std::string chunk = EntryOfSize(16 * 1024, 'z');
     for (int i = 0; i < 64; ++i) {  // 1 MiB into one shard
       const std::string key = KeyIn("aa", "hot" + std::to_string(i));
       disk.Put(key, chunk);
@@ -5429,7 +5551,7 @@ void TestDiskStorageEviction() {
     TempCacheDir tmp;
     const uint64_t max_size = 8192;
     storage::DiskStorage disk(tmp.path(), max_size, /*read_only=*/false);
-    const std::string payload(1024, 'w');
+    const std::string payload = EntryOfSize(1024, 'w');
 
     const std::string touched = KeyIn("cc", "touched");
     disk.Put(touched, payload);
@@ -5462,7 +5584,7 @@ void TestDiskStorageEviction() {
     if (arranged) {
       storage::DiskStorage disk("relative-cache", 1 << 20, /*read_only=*/false);
       const std::string key = KeyIn("ab", "relative");
-      disk.Put(key, "payload");
+      disk.Put(key, EntryOfSize(256, 'p'));
       const std::string entry = EntryPath("relative-cache", key);
       Age(entry, 10000);
       struct stat before {}, after {};
@@ -8179,6 +8301,7 @@ int main(int argc, char** argv) {
   TestPreprocessedHashSlicing();
   TestBlob();
   TestBlobSidecars();
+  TestBlobCompression();
   TestCacheChain();
   TestCacheChainRemote();
   TestDaemonProtocol();
@@ -8215,6 +8338,7 @@ int main(int argc, char** argv) {
   // disk cache does on every Put -- primes the cache in the parent, the child
   // inherits it, and the strict-umask assertion fails.
   TestDiskStorageEviction();
+  TestDiskStorageTornEntries();
   TestDiskStorageFiles();
   TestDiskTrimPins();
   // Also after TestWrittenFileMode, and for the same reason: it writes

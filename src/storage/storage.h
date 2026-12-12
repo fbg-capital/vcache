@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace vcache::storage {
@@ -109,10 +110,17 @@ struct Blob {
   std::vector<BlobSidecarFile> sidecar_files;
 };
 
+// Compresses the body with zstd unless that would not shrink it.
 std::string SerializeBlob(const Blob& blob);
 
 // Returns false if the data is truncated, has a bad magic, or fails its
-// checksum -- all of which are treated as a cache miss.
+// checksum or decompression -- all of which are treated as a cache miss.
+// Reads entries written before compression too.
 bool DeserializeBlob(const std::string& data, Blob* blob);
+
+// True when `data` is a whole entry: a known magic, the length it declares and
+// a matching checksum. Unlike DeserializeBlob it neither decompresses nor
+// parses, so a layer can afford it on every read.
+bool BlobIntact(std::string_view data);
 
 }  // namespace vcache::storage

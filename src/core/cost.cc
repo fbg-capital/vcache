@@ -312,7 +312,7 @@ void RecordCompileCost(const std::string& cache_dir, std::string_view operation,
 
   const std::string path = CostPath(cache_dir, key);
   // A lost cost file is a missing estimate, not a corrupt object, so skip the
-  // fsync WriteFileAtomic does for cache entries.
+  // fsync WriteFileAtomic does by default.
   if (!util::WriteFileAtomic(path, RenderCostFile(cost), /*durable=*/false)) {
     fail(path + ": " + std::strerror(errno));
     return;

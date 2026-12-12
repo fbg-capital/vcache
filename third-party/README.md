@@ -1,11 +1,12 @@
 # Third-party dependencies
 
-Five components, four of them committed here in full or in part. Nothing in this
+Six components, five of them committed here in full or in part. Nothing in this
 directory is unused: every file is compiled on at least one supported target.
 
 | Directory | Version | Licence | Committed? | Size | Used for |
 | --- | --- | --- | --- | --- | --- |
 | `blake3/` | 1.5.4 | Apache 2.0 w/ LLVM exception | yes | 418 KB | cache-key hashing |
+| `zstd/` | 1.5.7 library subset | BSD 3-clause | yes | 2.0 MB | cache-entry compression |
 | `tomlplusplus/` | 3.4.0 | MIT | yes | 477 KB | config-file parsing |
 | `boost/` | 1.86.0 subset | BSL-1.0 | yes | 4.2 MB | Spirit X3, for dependency-file parsing |
 | `curl/` | 8.14.1 `curl.h` subset | curl | yes | 4 KB | libcurl declarations, when the host has no curl headers |
@@ -23,8 +24,9 @@ deliberately left out.
 
 ## Why some are committed and one is not
 
-`blake3` and `tomlplusplus` are small enough that vendoring them outright is
-simpler than any fetch mechanism.
+`blake3`, `zstd` and `tomlplusplus` are small enough that vendoring them
+outright is simpler than any fetch mechanism. Vendoring zstd also keeps every
+target, CentOS 7 and macOS included, free of a new build dependency.
 
 `boost` is committed as a **932-header subset** of Boost 1.86.0 — 4.2 MB instead
 of 104 MB. Only Boost.Spirit X3 is used directly; the rest is what X3 reaches
