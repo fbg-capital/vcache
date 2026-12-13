@@ -17,9 +17,10 @@ inline constexpr uint32_t kWriting = 1;
 inline constexpr uint32_t kCommitted = 2;
 
 // No device number: a container's overlay gives the same files a new one on
-// every mount. The path takes its place, as the first eight bytes of its digest.
+// every mount. The path takes its place. The memo key's digest covers it, and
+// path_check holds eight more bytes of that key, so a slot matches the path too.
 struct FileIdentity {
-  uint64_t path_digest = 0;
+  uint64_t path_check = 0;
   uint64_t inode = 0;
   uint64_t size = 0;
   int64_t mtime_ns = 0;

@@ -6682,29 +6682,31 @@ void TestRustLinkerIdentity() {
 }
 
 #if defined(__linux__)
-// The first eight bytes of the path's digest, the first field of a memo identity.
-uint64_t MemoPathDigest(const std::string& absolute_path) {
-  const std::string hex = hash::HashString(absolute_path);
-  uint64_t value = 0;
-  for (int i = 0; i < 8; ++i) {
-    value |= std::stoull(hex.substr(2 * i, 2), nullptr, 16) << (8 * i);
-  }
-  return value;
+void UpdateWithStatFields(hash::Hasher* key, const struct stat& file_stat) {
+  key->UpdateU64(file_stat.st_ino);
+  key->UpdateU64(file_stat.st_size);
+  key->UpdateU64(static_cast<uint64_t>(file_stat.st_mtim.tv_sec * 1'000'000'000LL +
+                                       file_stat.st_mtim.tv_nsec));
+  key->UpdateU64(static_cast<uint64_t>(file_stat.st_ctim.tv_sec * 1'000'000'000LL +
+                                       file_stat.st_ctim.tv_nsec));
 }
 
-// A memo's name: the digest of the delimited tag and the five identity fields.
-// Before file-digest-memo-v2 the first field was the device number.
-std::string FileMemoKeyHex(const std::string& tag, uint64_t first_field,
-                           const struct stat& file_stat) {
+// A memo's name: the digest of the delimited tag, the delimited absolute path
+// and the inode, size, mtime and ctime.
+std::string PathMemoKeyHex(const std::string& absolute_path, const struct stat& file_stat) {
   hash::Hasher key;
-  key.UpdateDelimited(tag);
-  key.UpdateU64(first_field);
-  key.UpdateU64(file_stat.st_ino);
-  key.UpdateU64(file_stat.st_size);
-  key.UpdateU64(static_cast<uint64_t>(file_stat.st_mtim.tv_sec * 1'000'000'000LL +
-                                      file_stat.st_mtim.tv_nsec));
-  key.UpdateU64(static_cast<uint64_t>(file_stat.st_ctim.tv_sec * 1'000'000'000LL +
-                                      file_stat.st_ctim.tv_nsec));
+  key.UpdateDelimited("file-digest-memo-v2");
+  key.UpdateDelimited(absolute_path);
+  UpdateWithStatFields(&key, file_stat);
+  return key.Hex();
+}
+
+// The name file-digest-memo-v1 gave a memo: the device number where the path is now.
+std::string DeviceMemoKeyHex(const struct stat& file_stat) {
+  hash::Hasher key;
+  key.UpdateDelimited("file-digest-memo-v1");
+  key.UpdateU64(file_stat.st_dev);
+  UpdateWithStatFields(&key, file_stat);
   return key.Hex();
 }
 
@@ -6782,8 +6784,8 @@ void TestFileDigestMemo() {
     struct stat rlib_stat {};
     ::stat(rlib.c_str(), &rlib_stat);
     CheckEq(memo_files().empty() ? "" : util::BaseName(memo_files().front().path),
-            FileMemoKeyHex("file-digest-memo-v2", MemoPathDigest(rlib), rlib_stat),
-            "a memo is named by the digest of the delimited tag and the five identity fields");
+            PathMemoKeyHex(rlib, rlib_stat),
+            "a memo is named by the digest of the delimited tag and path and four stat fields");
   }
 #endif
 
@@ -6869,8 +6871,7 @@ void TestFileDigestTable() {
     // releases derived from the first eight hex digits of the memo key.
     struct stat input_stat {};
     ::stat(input.c_str(), &input_stat);
-    const std::string key =
-        FileMemoKeyHex("file-digest-memo-v2", MemoPathDigest(input), input_stat);
+    const std::string key = PathMemoKeyHex(input, input_stat);
     const size_t bucket = std::stoul(key.substr(0, 8), nullptr, 16) % kSlotCount;
     CheckEq(std::to_string((slot_offset - kHeaderBytes) / sizeof(TableSlot)),
             std::to_string(bucket), "a table entry sits in the bucket its key's hex prefix names");
@@ -6903,7 +6904,7 @@ void TestFileDigestTable() {
     std::memcpy(old_bytes.data(), &old_header, sizeof(old_header));
     TableSlot old_slot {};
     old_slot.state = kCommitted;
-    old_slot.identity.path_digest = input_stat.st_dev;
+    old_slot.identity.path_check = input_stat.st_dev;
     old_slot.identity.inode = input_stat.st_ino;
     old_slot.identity.size = input_stat.st_size;
     old_slot.identity.mtime_ns =
@@ -6913,8 +6914,7 @@ void TestFileDigestTable() {
     std::memcpy(old_slot.digest, planted.data(), kDigestHexLen);
     const std::string old_checksum = checksum(old_slot);
     std::memcpy(old_slot.checksum, old_checksum.data(), kDigestHexLen);
-    const std::string old_key =
-        FileMemoKeyHex("file-digest-memo-v1", input_stat.st_dev, input_stat);
+    const std::string old_key = DeviceMemoKeyHex(input_stat);
     const size_t old_bucket = std::stoul(old_key.substr(0, 8), nullptr, 16) % kSlotCount;
     std::memcpy(old_bytes.data() + kHeaderBytes + old_bucket * sizeof(old_slot), &old_slot,
                 sizeof(old_slot));
@@ -6938,7 +6938,7 @@ void TestFileDigestTable() {
   damaged("torn checksum", [](auto& entry) { entry.checksum[0] ^= 1; });
   damaged("torn digest", [](auto& entry) { entry.digest[0] = 'b'; });
   const std::vector<std::pair<std::string, std::function<void(FileIdentity&)>>> fields = {
-      {"path", [](FileIdentity& identity) { ++identity.path_digest; }},
+      {"path", [](FileIdentity& identity) { ++identity.path_check; }},
       {"inode", [](FileIdentity& identity) { ++identity.inode; }},
       {"size", [](FileIdentity& identity) { ++identity.size; }},
       {"mtime", [](FileIdentity& identity) { ++identity.mtime_ns; }},
@@ -6979,7 +6979,7 @@ void TestFileDigestTable() {
     for (size_t index = 0; index < kSlotCount; ++index) {
       TableSlot dead {};
       dead.state = kCommitted;
-      dead.identity.path_digest = 0xdead;
+      dead.identity.path_check = 0xdead;
       dead.identity.inode = index + 1;
       std::memcpy(dead.digest, planted.data(), kDigestHexLen);
       const std::string dead_checksum = checksum(dead);
@@ -7108,9 +7108,7 @@ void TestFileDigestMemoIdentity() {
     struct stat input_stat {};
     ::stat(input.c_str(), &input_stat);
     const std::string memo_dir = files_memo_dir("old-tag");
-    util::WriteFileAtomic(
-        memo_dir + "/" + FileMemoKeyHex("file-digest-memo-v1", input_stat.st_dev, input_stat),
-        planted);
+    util::WriteFileAtomic(memo_dir + "/" + DeviceMemoKeyHex(input_stat), planted);
     CheckEq(lookup(input, memo_dir), real, "a memo file keyed by device is not read");
   }
 
@@ -7137,6 +7135,20 @@ void TestFileDigestMemoIdentity() {
     CheckEq(lookup("input.h", memo_dir), real,
             "the same relative path from another directory is hashed again");
     Check(::chdir(cwd.c_str()) == 0, "test returns to its directory");
+  }
+
+  {
+    std::string deep = *scratch;
+    while (deep.size() < 700) deep += "/" + std::string(60, 'd');
+    util::MakeDirs(deep);
+    const std::string long_input = deep + "/input.h";
+    util::WriteFileAtomic(long_input, "#define LONG_INPUT 1\n");
+    const std::string memo_dir = files_memo_dir("long-path");
+    lookup(long_input, memo_dir);
+    struct stat long_stat {};
+    ::stat(long_input.c_str(), &long_stat);
+    Check(util::FileExists(memo_dir + "/" + PathMemoKeyHex(long_input, long_stat)),
+          "a path over 512 bytes is keyed in full, like a short one");
   }
 
   // The same files through a second overlay mount at the same path: a new

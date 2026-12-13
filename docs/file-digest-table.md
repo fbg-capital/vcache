@@ -10,9 +10,10 @@ absent-path probes and result keys are unchanged.
 
 The path is the absolute path the lookup stats: a relative path is joined to the
 current directory first, and nothing else is rewritten, so two spellings of one
-file are two identities that each cost a hash once. It enters the identity as the
-first eight bytes of its BLAKE3 digest; the memo key is the digest of the tag
-`file-digest-memo-v2` and the five fields.
+file are two identities that each cost a hash once. The memo key is the BLAKE3
+digest of the tag `file-digest-memo-v2`, the path, and the inode, size, mtime and
+ctime; a table slot holds the four stat fields and bytes 8-15 of the key in
+place of the path, so one hash per lookup covers both.
 
 Up to `file-digest-memo-v1` (table `table-v1`) the first field was the device
 number. Every dc build runs in a new podman container whose overlay mount gives
@@ -52,7 +53,7 @@ order; mismatched byte order or layout is rejected. The remaining header page is
 zero padding. The storage version is independent of cache-key versions.
 
 Each slot has a 32-bit atomic state, a reserved word, the 40-byte identity (path
-digest, inode, size, mtime, ctime), the
+check from the key, inode, size, mtime, ctime), the
 64-byte lowercase hex BLAKE3 content digest, a 64-byte hex BLAKE3 checksum of the
 identity bytes followed by the digest, and alignment padding. The first eight hex
 digits of the existing identity memo key choose a bucket; lookup and insertion
