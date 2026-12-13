@@ -16,6 +16,10 @@
 #include <sys/un.h>
 #if defined(__linux__)
 #include <sys/vfs.h>
+#if defined(__linux__)
+#include <sched.h>
+#include <sys/mount.h>
+#endif
 #endif
 
 #include <cerrno>
@@ -6699,6 +6703,66 @@ void TestRustLinkerIdentity() {
   ::setenv("PATH", old_path.c_str(), 1);
 }
 
+#if defined(__linux__)
+void UpdateWithStatFields(hash::Hasher* key, const struct stat& file_stat) {
+  key->UpdateU64(file_stat.st_ino);
+  key->UpdateU64(file_stat.st_size);
+  key->UpdateU64(static_cast<uint64_t>(file_stat.st_mtim.tv_sec * 1'000'000'000LL +
+                                       file_stat.st_mtim.tv_nsec));
+  key->UpdateU64(static_cast<uint64_t>(file_stat.st_ctim.tv_sec * 1'000'000'000LL +
+                                       file_stat.st_ctim.tv_nsec));
+}
+
+// A memo's name: the digest of the delimited tag, the delimited absolute path
+// and the inode, size, mtime and ctime.
+std::string PathMemoKeyHex(const std::string& absolute_path, const struct stat& file_stat) {
+  hash::Hasher key;
+  key.UpdateDelimited("file-digest-memo-v2");
+  key.UpdateDelimited(absolute_path);
+  UpdateWithStatFields(&key, file_stat);
+  return key.Hex();
+}
+
+// The name file-digest-memo-v1 gave a memo: the device number where the path is now.
+std::string DeviceMemoKeyHex(const struct stat& file_stat) {
+  hash::Hasher key;
+  key.UpdateDelimited("file-digest-memo-v1");
+  key.UpdateU64(file_stat.st_dev);
+  UpdateWithStatFields(&key, file_stat);
+  return key.Hex();
+}
+
+std::string FileMemoSlotChecksum(const hash::file_memo::TableSlot& slot) {
+  hash::Hasher hasher;
+  hasher.Update(&slot.identity, sizeof(slot.identity));
+  hasher.Update(slot.digest, sizeof(slot.digest));
+  return hasher.Hex();
+}
+
+// Rewrites the digest of every committed slot of the table at `table_path`,
+// with a matching checksum, and returns how many it rewrote.
+size_t PlantFileMemoTableDigests(const std::string& table_path, const std::string& digest) {
+  using namespace hash::file_memo;
+  const std::string bytes = util::ReadFile(table_path).value_or("");
+  if (bytes.size() != kTableBytes) return 0;
+  const int fd = ::open(table_path.c_str(), O_WRONLY | O_CLOEXEC);
+  if (fd < 0) return 0;
+  size_t planted = 0;
+  for (size_t index = 0; index < kSlotCount; ++index) {
+    TableSlot slot {};
+    const size_t offset = kHeaderBytes + index * sizeof(slot);
+    std::memcpy(&slot, bytes.data() + offset, sizeof(slot));
+    if (slot.state != kCommitted) continue;
+    std::memcpy(slot.digest, digest.data(), hash::kDigestHexLen);
+    const std::string checksum = FileMemoSlotChecksum(slot);
+    std::memcpy(slot.checksum, checksum.data(), hash::kDigestHexLen);
+    if (::pwrite(fd, &slot, sizeof(slot), offset) == sizeof(slot)) ++planted;
+  }
+  ::close(fd);
+  return planted;
+}
+#endif
+
 void TestFileDigestMemo() {
   Section("hash::file digest memo");
 
@@ -6739,20 +6803,11 @@ void TestFileDigestMemo() {
   Check(memo_files().size() == 1, "a settled file gets one memo");
 #if defined(__linux__)
   {
-    // Memos and table slots written by earlier releases stay reachable.
     struct stat rlib_stat {};
     ::stat(rlib.c_str(), &rlib_stat);
-    hash::Hasher key;
-    key.UpdateDelimited("file-digest-memo-v1");
-    key.UpdateU64(rlib_stat.st_dev);
-    key.UpdateU64(rlib_stat.st_ino);
-    key.UpdateU64(rlib_stat.st_size);
-    key.UpdateU64(static_cast<uint64_t>(rlib_stat.st_mtim.tv_sec * 1'000'000'000LL +
-                                        rlib_stat.st_mtim.tv_nsec));
-    key.UpdateU64(static_cast<uint64_t>(rlib_stat.st_ctim.tv_sec * 1'000'000'000LL +
-                                        rlib_stat.st_ctim.tv_nsec));
-    CheckEq(memo_files().empty() ? "" : util::BaseName(memo_files().front().path), key.Hex(),
-            "a memo is named by the digest of the delimited tag and the five identity fields");
+    CheckEq(memo_files().empty() ? "" : util::BaseName(memo_files().front().path),
+            PathMemoKeyHex(rlib, rlib_stat),
+            "a memo is named by the digest of the delimited tag and path and four stat fields");
   }
 #endif
 
@@ -6838,16 +6893,8 @@ void TestFileDigestTable() {
     // releases derived from the first eight hex digits of the memo key.
     struct stat input_stat {};
     ::stat(input.c_str(), &input_stat);
-    hash::Hasher key;
-    key.UpdateDelimited("file-digest-memo-v1");
-    key.UpdateU64(input_stat.st_dev);
-    key.UpdateU64(input_stat.st_ino);
-    key.UpdateU64(input_stat.st_size);
-    key.UpdateU64(static_cast<uint64_t>(input_stat.st_mtim.tv_sec * 1'000'000'000LL +
-                                        input_stat.st_mtim.tv_nsec));
-    key.UpdateU64(static_cast<uint64_t>(input_stat.st_ctim.tv_sec * 1'000'000'000LL +
-                                        input_stat.st_ctim.tv_nsec));
-    const size_t bucket = std::stoul(key.Hex().substr(0, 8), nullptr, 16) % kSlotCount;
+    const std::string key = PathMemoKeyHex(input, input_stat);
+    const size_t bucket = std::stoul(key.substr(0, 8), nullptr, 16) % kSlotCount;
     CheckEq(std::to_string((slot_offset - kHeaderBytes) / sizeof(TableSlot)),
             std::to_string(bucket), "a table entry sits in the bucket its key's hex prefix names");
   }
@@ -6855,12 +6902,7 @@ void TestFileDigestTable() {
   std::memcpy(&slot, bytes.data() + slot_offset, sizeof(slot));
   const std::string planted(kDigestHexLen, 'a');
   std::memcpy(slot.digest, planted.data(), kDigestHexLen);
-  auto checksum = [](const TableSlot& entry) {
-    hash::Hasher hasher;
-    hasher.Update(&entry.identity, sizeof(entry.identity));
-    hasher.Update(entry.digest, sizeof(entry.digest));
-    return hasher.Hex();
-  };
+  const auto checksum = FileMemoSlotChecksum;
   const std::string planted_checksum = checksum(slot);
   std::memcpy(slot.checksum, planted_checksum.data(), kDigestHexLen);
   auto write_slot = [&](const std::string& path, const TableSlot& entry) {
@@ -6872,6 +6914,36 @@ void TestFileDigestTable() {
   };
   Check(write_slot(table_path, slot), "test publishes a checksummed memo fixture");
   CheckEq(lookup(memo_dir), planted, "warm lookup uses the shared memo");
+  {
+    // A table-v1 slot names its file by device: never read with the identity
+    // that replaced it.
+    struct stat input_stat {};
+    ::stat(input.c_str(), &input_stat);
+    std::string old_bytes(kTableBytes, '\0');
+    const TableHeader old_header{
+        {'V', 'C', 'M', 'E', 'M', 'O', '\r', '\n'}, 1, 0x01020304,
+        kHeaderBytes, sizeof(TableSlot), kSlotCount, 0};
+    std::memcpy(old_bytes.data(), &old_header, sizeof(old_header));
+    TableSlot old_slot {};
+    old_slot.state = kCommitted;
+    old_slot.identity.path_check = input_stat.st_dev;
+    old_slot.identity.inode = input_stat.st_ino;
+    old_slot.identity.size = input_stat.st_size;
+    old_slot.identity.mtime_ns =
+        input_stat.st_mtim.tv_sec * 1'000'000'000LL + input_stat.st_mtim.tv_nsec;
+    old_slot.identity.ctime_ns =
+        input_stat.st_ctim.tv_sec * 1'000'000'000LL + input_stat.st_ctim.tv_nsec;
+    std::memcpy(old_slot.digest, planted.data(), kDigestHexLen);
+    const std::string old_checksum = checksum(old_slot);
+    std::memcpy(old_slot.checksum, old_checksum.data(), kDigestHexLen);
+    const std::string old_key = DeviceMemoKeyHex(input_stat);
+    const size_t old_bucket = std::stoul(old_key.substr(0, 8), nullptr, 16) % kSlotCount;
+    std::memcpy(old_bytes.data() + kHeaderBytes + old_bucket * sizeof(old_slot), &old_slot,
+                sizeof(old_slot));
+    const std::string old_dir = *scratch + "/old-table";
+    util::WriteFileAtomic(old_dir + "/table-v1", old_bytes);
+    CheckEq(lookup(old_dir), original, "a table-v1 entry keyed by device is not read");
+  }
 
   auto damaged = [&](const std::string& name, const std::function<void(TableSlot&)>& mutate) {
     const std::string directory = *scratch + "/" + name;
@@ -6887,11 +6959,20 @@ void TestFileDigestTable() {
   damaged("unknown publication state", [](auto& entry) { entry.state = 99; });
   damaged("torn checksum", [](auto& entry) { entry.checksum[0] ^= 1; });
   damaged("torn digest", [](auto& entry) { entry.digest[0] = 'b'; });
-  damaged("different file identity", [&](auto& entry) {
-    ++entry.identity.inode;
-    const std::string changed_checksum = checksum(entry);
-    std::memcpy(entry.checksum, changed_checksum.data(), kDigestHexLen);
-  });
+  const std::vector<std::pair<std::string, std::function<void(FileIdentity&)>>> fields = {
+      {"path", [](FileIdentity& identity) { ++identity.path_check; }},
+      {"inode", [](FileIdentity& identity) { ++identity.inode; }},
+      {"size", [](FileIdentity& identity) { ++identity.size; }},
+      {"mtime", [](FileIdentity& identity) { ++identity.mtime_ns; }},
+      {"ctime", [](FileIdentity& identity) { ++identity.ctime_ns; }},
+  };
+  for (const auto& [field, change] : fields) {
+    damaged("different file " + field, [&](auto& entry) {
+      change(entry.identity);
+      const std::string changed_checksum = checksum(entry);
+      std::memcpy(entry.checksum, changed_checksum.data(), kDigestHexLen);
+    });
+  }
 
   for (const std::string damage : {"truncated", "version", "layout", "full"}) {
     std::string damaged_bytes = bytes;
@@ -6920,7 +7001,7 @@ void TestFileDigestTable() {
     for (size_t index = 0; index < kSlotCount; ++index) {
       TableSlot dead {};
       dead.state = kCommitted;
-      dead.identity.device = 0xdead;
+      dead.identity.path_check = 0xdead;
       dead.identity.inode = index + 1;
       std::memcpy(dead.digest, planted.data(), kDigestHexLen);
       const std::string dead_checksum = checksum(dead);
@@ -7010,6 +7091,167 @@ void TestFileDigestTable() {
   CheckEq(lookup(memo_dir), hash::HashString("third"), "live mapping survives table removal");
   lookup(*scratch + "/other-store");
   CheckEq(lookup(memo_dir), hash::HashString("third"), "new mapping recreates a trimmed table");
+#endif
+}
+
+// A memo names its file by path, inode, size, mtime and ctime, not by device.
+void TestFileDigestMemoIdentity() {
+#if defined(__linux__)
+  Section("hash::file digest memo identity");
+  using namespace hash::file_memo;
+  auto scratch = util::MakeTempDir("vcache-filehash-identity-");
+  Check(scratch.has_value(), "memo identity scratch exists");
+  if (!scratch) return;
+  struct ScratchGuard {
+    std::string path;
+    ~ScratchGuard() { util::RemoveRecursive(path); }
+  } guard{*scratch};
+  const int64_t settled_now = util::NowUnixNs() + 60'000'000'000;
+  const std::string planted(hash::kDigestHexLen, 'a');
+  auto lookup = [&](const std::string& path, const std::string& memo_dir) {
+    return hash::HashFileMemoizedAt(path, memo_dir, settled_now).value_or("");
+  };
+  // Memo files only: an unreadable table sends every lookup to them.
+  auto files_memo_dir = [&](const std::string& name) {
+    const std::string directory = *scratch + "/" + name;
+    util::WriteFileAtomic(directory + "/" + kTableName, "unsupported");
+    return directory;
+  };
+  auto plant_memo_files = [&](const std::string& memo_dir) {
+    for (const util::FileEntry& memo : util::ListFilesRecursive(memo_dir)) {
+      if (util::BaseName(memo.path) != kTableName) util::WriteFileAtomic(memo.path, planted);
+    }
+  };
+  const std::string input = *scratch + "/input.h";
+  util::WriteFileAtomic(input, "#define INPUT 1\n");
+  const std::string real = hash::HashFile(input).value_or("");
+
+  {
+    struct stat input_stat {};
+    ::stat(input.c_str(), &input_stat);
+    const std::string memo_dir = files_memo_dir("old-tag");
+    util::WriteFileAtomic(memo_dir + "/" + DeviceMemoKeyHex(input_stat), planted);
+    CheckEq(lookup(input, memo_dir), real, "a memo file keyed by device is not read");
+  }
+
+  {
+    const std::string memo_dir = files_memo_dir("paths");
+    lookup(input, memo_dir);
+    plant_memo_files(memo_dir);
+    CheckEq(lookup(input, memo_dir), planted, "the memoised path answers from its memo");
+    const std::string alias = *scratch + "/alias.h";
+    Check(::symlink(input.c_str(), alias.c_str()) == 0, "test links a second path to the file");
+    CheckEq(lookup(alias, memo_dir), real, "the same file under another path is hashed again");
+
+    // A relative path is keyed by where it resolves: from another directory the
+    // same spelling names another file.
+    const std::string elsewhere = *scratch + "/elsewhere";
+    util::MakeDirs(elsewhere);
+    ::symlink(input.c_str(), (elsewhere + "/input.h").c_str());
+    const std::string cwd = util::CurrentDir();
+    Check(::chdir(scratch->c_str()) == 0, "test enters the scratch directory");
+    lookup("input.h", memo_dir);
+    plant_memo_files(memo_dir);
+    CheckEq(lookup("input.h", memo_dir), planted, "a relative path answers from its memo");
+    Check(::chdir(elsewhere.c_str()) == 0, "test enters another directory");
+    CheckEq(lookup("input.h", memo_dir), real,
+            "the same relative path from another directory is hashed again");
+    Check(::chdir(cwd.c_str()) == 0, "test returns to its directory");
+  }
+
+  {
+    std::string deep = *scratch;
+    while (deep.size() < 700) deep += "/" + std::string(60, 'd');
+    util::MakeDirs(deep);
+    const std::string long_input = deep + "/input.h";
+    util::WriteFileAtomic(long_input, "#define LONG_INPUT 1\n");
+    const std::string memo_dir = files_memo_dir("long-path");
+    lookup(long_input, memo_dir);
+    struct stat long_stat {};
+    ::stat(long_input.c_str(), &long_stat);
+    Check(util::FileExists(memo_dir + "/" + PathMemoKeyHex(long_input, long_stat)),
+          "a path over 512 bytes is keyed in full, like a short one");
+  }
+
+  // The same files through a second overlay mount at the same path: a new
+  // device, as each container's overlay gets one. Needs an unprivileged user
+  // and mount namespace that may mount overlayfs.
+  const std::string lower = *scratch + "/lower";
+  const std::string empty = *scratch + "/empty";
+  const std::string mount_point = *scratch + "/mnt";
+  util::MakeDirs(empty);
+  util::MakeDirs(mount_point);
+  util::WriteFileAtomic(lower + "/input.h", "#define INPUT 1\n");
+  const std::string files_dir = files_memo_dir("overlay-files");
+  const std::string table_dir = *scratch + "/overlay-table";
+  const std::string report = *scratch + "/overlay-report";
+  const pid_t child = ::fork();
+  if (child == 0) {
+    const std::string uid_map = "0 " + std::to_string(::getuid()) + " 1";
+    const std::string gid_map = "0 " + std::to_string(::getgid()) + " 1";
+    auto write_proc = [](const char* path, const std::string& text) {
+      const int fd = ::open(path, O_WRONLY | O_CLOEXEC);
+      const bool written =
+          fd >= 0 && ::write(fd, text.data(), text.size()) == static_cast<ssize_t>(text.size());
+      if (fd >= 0) ::close(fd);
+      return written;
+    };
+    if (::unshare(CLONE_NEWUSER | CLONE_NEWNS) != 0 ||
+        !write_proc("/proc/self/setgroups", "deny") ||
+        !write_proc("/proc/self/uid_map", uid_map) ||
+        !write_proc("/proc/self/gid_map", gid_map) ||
+        ::mount(nullptr, "/", nullptr, MS_REC | MS_PRIVATE, nullptr) != 0) {
+      _exit(77);
+    }
+    const std::string options = "lowerdir=" + lower + ":" + empty;
+    auto mount_overlay = [&]() {
+      return ::mount("overlay", mount_point.c_str(), "overlay", MS_RDONLY, options.c_str()) == 0;
+    };
+    const std::string path = mount_point + "/input.h";
+    struct stat first {};
+    if (!mount_overlay() || ::stat(path.c_str(), &first) != 0) _exit(77);
+    std::string lines;
+    lines += "files-first=" + lookup(path, files_dir) + "\n";
+    lines += "table-first=" + lookup(path, table_dir) + "\n";
+    plant_memo_files(files_dir);
+    lines += "table-planted=" +
+             std::to_string(PlantFileMemoTableDigests(table_dir + "/" + kTableName, planted)) +
+             "\n";
+    // Mounted over the first, so the path now resolves through a new device.
+    struct stat second {};
+    if (!mount_overlay() || ::stat(path.c_str(), &second) != 0) _exit(78);
+    const bool same_file = first.st_ino == second.st_ino && first.st_size == second.st_size &&
+                           first.st_mtim.tv_sec == second.st_mtim.tv_sec &&
+                           first.st_mtim.tv_nsec == second.st_mtim.tv_nsec &&
+                           first.st_ctim.tv_sec == second.st_ctim.tv_sec &&
+                           first.st_ctim.tv_nsec == second.st_ctim.tv_nsec;
+    lines += std::string("new-device=") + (first.st_dev != second.st_dev ? "yes" : "no") + "\n";
+    lines += std::string("same-file=") + (same_file ? "yes" : "no") + "\n";
+    lines += "files-second=" + lookup(path, files_dir) + "\n";
+    lines += "table-second=" + lookup(path, table_dir) + "\n";
+    _exit(util::WriteFileAtomic(report, lines) ? 0 : 79);
+  }
+  int status = 0;
+  const bool exited = child > 0 && ::waitpid(child, &status, 0) == child && WIFEXITED(status);
+  if (exited && WEXITSTATUS(status) == 77) {
+    std::printf("  SKIP overlay remount: no unprivileged mount namespace with overlayfs\n");
+    return;
+  }
+  Check(exited && WEXITSTATUS(status) == 0, "overlay remount fixture runs");
+  std::map<std::string, std::string> values;
+  for (const std::string& line : util::Split(util::ReadFile(report).value_or(""), '\n')) {
+    const size_t equals = line.find('=');
+    if (equals != std::string::npos) values[line.substr(0, equals)] = line.substr(equals + 1);
+  }
+  CheckEq(values["new-device"], "yes", "the second mount gives the file a new device");
+  CheckEq(values["same-file"], "yes", "and the same inode, size, mtime and ctime");
+  CheckEq(values["files-first"], real, "the first mount's lookup hashes the file");
+  CheckEq(values["table-first"], real, "the first mount's table lookup hashes the file");
+  Check(values["table-planted"] != "0", "test plants the table entry");
+  CheckEq(values["files-second"], planted,
+          "a memo file answers for the same path through a new device");
+  CheckEq(values["table-second"], planted,
+          "the table answers for the same path through a new device");
 #endif
 }
 
@@ -8441,6 +8683,7 @@ int main(int argc, char** argv) {
   if (argc == 2 && std::string(argv[1]) == "--file-memo-tests") {
     TestFileDigestMemo();
     TestFileDigestTable();
+    TestFileDigestMemoIdentity();
     return g_fail == 0 ? 0 : 1;
   }
   if (argc == 2 && std::string(argv[1]) == "--session-daemon-startup-probe") {
@@ -8551,6 +8794,7 @@ int main(int argc, char** argv) {
   TestRustLinkerIdentity();
   TestFileDigestMemo();
   TestFileDigestTable();
+  TestFileDigestMemoIdentity();
   TestCxxManifest();
   TestCxxManifestTrace();
   TestCxxAbsentList();
