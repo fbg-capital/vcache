@@ -5,7 +5,8 @@
 // A rustc lookup hashes every --extern, and those are rlibs and rmetas of
 // hundreds of megabytes that rarely change between builds. Hashing them in full
 // on every lookup dominated the cost of a hit, so their digests are remembered
-// under <cache_dir>/filehash, keyed by what stat(2) says about the file.
+// under <cache_dir>/filehash, keyed by the file's path and what stat(2) says
+// about it.
 // Supported local Linux filesystems share a bounded mapped table; other cases
 // retain individual memo files. See docs/file-digest-table.md for the protocol.
 #pragma once
@@ -19,8 +20,8 @@ namespace vcache::hash {
 
 std::string FileDigestMemoDir(const std::string& cache_dir);
 
-// Same answer as HashFile, read from `memo_dir` when the file's device, inode,
-// size, mtime and ctime match a memo written earlier.
+// Same answer as HashFile, read from `memo_dir` when the file's absolute path,
+// inode, size, mtime and ctime match a memo written earlier.
 std::optional<std::string> HashFileMemoized(const std::string& path,
                                             const std::string& memo_dir);
 

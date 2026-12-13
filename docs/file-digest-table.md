@@ -1,21 +1,58 @@
 # Shared file digest memo table
 
 `HashFileMemoized` still returns a content digest. Its memo identity is the complete
-device, inode, size, nanosecond mtime and nanosecond ctime tuple. Both timestamps
+path, inode, size, nanosecond mtime and nanosecond ctime tuple. Both timestamps
 must be at least two seconds old, including on a memo hit. A fresh hash is recorded
 only if a second stat matches the identity read before hashing. Manifest validation,
 absent-path probes and result keys are unchanged.
 
+## Identity
+
+The path is the absolute path the lookup stats: a relative path is joined to the
+current directory first, and nothing else is rewritten, so two spellings of one
+file are two identities that each cost a hash once. It enters the identity as the
+first eight bytes of its BLAKE3 digest; the memo key is the digest of the tag
+`file-digest-memo-v2` and the five fields.
+
+Up to `file-digest-memo-v1` (table `table-v1`) the first field was the device
+number. Every dc build runs in a new podman container whose overlay mount gives
+the same system headers a new device number, so the first hit of each
+translation unit in a fresh container re-hashed every header it included, and
+each container filled the table with identities that never recurred.
+
+Dropping the device keeps the memo sound because the remaining fields already
+carry the weight the device number appeared to. A wrong digest needs a file
+whose contents differ from the memoised file's while its path, inode, size,
+mtime and ctime all match:
+
+- A file changed in place moves its ctime, which no caller can set: `utimensat`
+  restores mtime, never ctime.
+- A file created, renamed or linked onto the path after the memo was written
+  has a ctime from that moment. The memo was written at least two seconds after
+  the old file's ctime, so the new ctime differs unless the clock went back.
+- A file that already existed somewhere else (another filesystem mounted over
+  the path, a moved symlink in the path) was created by a separate event, and
+  must still match inode, size, mtime and ctime to the nanosecond. Container
+  image layers unpacked at different times differ in ctime.
+
+The device number never excluded the last case either: overlay, FUSE, tmpfs and
+Btrfs subvolumes take anonymous device numbers that the kernel hands out again
+after an unmount, and two containers run one after the other usually see the
+same one. Block-level copies of a filesystem carry identical metadata and
+identical contents together. The path, unlike the device, separates two
+mounted filesystems that both hold an inode with equal size and times.
+
 ## Storage and publication
 
-`filehash/table-v1` has a 4,096-byte header page followed by 16,384 aligned
+`filehash/table-v2` has a 4,096-byte header page followed by 16,384 aligned
 192-byte slots: 3,149,824 bytes total. The first 32 header bytes contain the
-eight-byte `VCMEMO\r\n` magic, 32-bit version 1, byte-order tag `0x01020304`, header
+eight-byte `VCMEMO\r\n` magic, 32-bit version 2, byte-order tag `0x01020304`, header
 size, slot size, slot count and a zero reserved word. Integer fields use host byte
 order; mismatched byte order or layout is rejected. The remaining header page is
 zero padding. The storage version is independent of cache-key versions.
 
-Each slot has a 32-bit atomic state, a reserved word, the 40-byte identity, the
+Each slot has a 32-bit atomic state, a reserved word, the 40-byte identity (path
+digest, inode, size, mtime, ctime), the
 64-byte lowercase hex BLAKE3 content digest, a 64-byte hex BLAKE3 checksum of the
 identity bytes followed by the digest, and alignment padding. The first eight hex
 digits of the existing identity memo key choose a bucket; lookup and insertion
@@ -40,12 +77,12 @@ entry, and replacement never takes a slot in writing. Competing fills may create
 duplicate entries, which cost capacity but return the same digest.
 
 Replacement keeps dead identities from filling the table. A regenerated header
-gets a new inode and timestamps, and every header under a container's overlay
-gets a new device number with each mount: a dc store, one container per build,
-held eight or nine device numbers for one set of system headers after a few
-builds. The full table then sent every later lookup to a memo file: about 4,400
-more system calls for dc's `Price.cpp` manifest hit (1,094 headers), and a memo
-file written per header whenever an identity was new.
+gets a new inode and timestamps. Under `table-v1`, every header under a
+container's overlay also got a new device number with each mount: a dc store,
+one container per build, held eight or nine device numbers for one set of
+system headers after a few builds. The full table then sent every later lookup
+to a memo file: about 4,400 more system calls for dc's `Price.cpp` manifest hit
+(1,094 headers), and a memo file written per header whenever an identity was new.
 
 The creator uses exclusive creation, allocates the full file with `posix_fallocate`,
 then writes the header. Other processes accept only the exact size and header.
@@ -89,7 +126,11 @@ memory and lookup work remain bounded.
 
 ## Key compatibility
 
-No semantic cache namespace changes. The complete identity, content digest and
+No result-key or manifest namespace changes: the memo only answers what a file's
+contents hash to. The path-based identity has its own memo tag
+(`file-digest-memo-v2`) and table (`table-v2`, version 2), so no binary reads a
+memo with the other identity; `table-v1` and v1 memo files go at the next
+`--trim` after 30 days unwritten. The complete identity, content digest and
 before/after recording checks are preserved. The settling check also applies to
 reads, so a future-clock test entry or a clock rollback cannot bypass it. This
 does not change result keys or dependency discovery. Table representation is

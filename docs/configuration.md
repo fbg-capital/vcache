@@ -718,7 +718,7 @@ per line, then one `reason<TAB>name<TAB>count` line per non-zero reason. Older
 versions read only the leading counters, and drop the reason lines when they
 next update the file. Memoised compiler fingerprints live in `<dir>/compilers/`,
 and the digests of rustc `--extern` files and of the files C/C++ manifest
-states list, keyed by device, inode, size, mtime and ctime, in
+states list, keyed by absolute path, inode, size, mtime and ctime, in
 `<dir>/filehash/`. Supported local Linux filesystems use a bounded 3 MiB shared
 digest table there; other platforms and table failures retain individual memo
 files. See [the table protocol](file-digest-table.md) for publication, recovery
@@ -1143,7 +1143,7 @@ earlier compile read, with their digests, the paths it probed and did not find,
 and the key that compile was stored under. A lookup re-hashes the files of each
 state and checks its absent paths are still absent, and serves the first state that
 matches in full; an unchanged file costs a `stat` and a read of its memo,
-because digests are memoised by device, inode, size, mtime and ctime, and an
+because digests are memoised by path, inode, size, mtime and ctime, and an
 absent path one `lstat`. Nothing is trusted on mtime alone. A manifest keeps up
 to eight states, newest first. A state recorded again with the same files,
 digests and absent paths replaces its older copy; states that differ in those

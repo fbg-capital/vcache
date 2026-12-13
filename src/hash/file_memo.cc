@@ -36,11 +36,20 @@ int64_t ToNs(const struct timespec& ts) {
 
 using file_memo::FileIdentity;
 
-std::optional<FileIdentity> StatIdentity(const std::string& path) {
+uint64_t PathDigest(std::string_view absolute_path) {
+  unsigned char digest[kDigestLen];
+  HashBytes(absolute_path, digest);
+  uint64_t value = 0;
+  for (int i = 0; i < 8; ++i) value |= static_cast<uint64_t>(digest[i]) << (8 * i);
+  return value;
+}
+
+std::optional<FileIdentity> StatIdentity(const std::string& absolute_path,
+                                         uint64_t path_digest) {
   struct stat st;
-  if (::stat(path.c_str(), &st) != 0) return std::nullopt;
+  if (::stat(absolute_path.c_str(), &st) != 0) return std::nullopt;
   FileIdentity id;
-  id.device = static_cast<uint64_t>(st.st_dev);
+  id.path_digest = path_digest;
   id.inode = static_cast<uint64_t>(st.st_ino);
   id.size = static_cast<uint64_t>(st.st_size);
 #if defined(__APPLE__)
@@ -59,11 +68,11 @@ struct MemoKey {
   std::string Hex() const { return util::HexEncode(bytes, kDigestLen); }
 };
 
-// The digest of what Hasher::UpdateDelimited("file-digest-memo-v1") and an
+// The digest of what Hasher::UpdateDelimited("file-digest-memo-v2") and an
 // UpdateU64 per identity field would feed, built in one buffer: a manifest
 // lookup computes one per header.
 MemoKey MemoKeyFor(const FileIdentity& id) {
-  static constexpr std::string_view kTag = "file-digest-memo-v1";
+  static constexpr std::string_view kTag = "file-digest-memo-v2";
   char record[8 + kTag.size() + 5 * 8];
   size_t length = 0;
   const auto append_u64 = [&](uint64_t value) {
@@ -72,7 +81,7 @@ MemoKey MemoKeyFor(const FileIdentity& id) {
   append_u64(kTag.size());
   std::memcpy(record + length, kTag.data(), kTag.size());
   length += kTag.size();
-  append_u64(id.device);
+  append_u64(id.path_digest);
   append_u64(id.inode);
   append_u64(id.size);
   append_u64(static_cast<uint64_t>(id.mtime_ns));
@@ -177,9 +186,8 @@ class DigestTable {
     }
     // A full window replaces one committed slot, chosen by the key so that keys
     // sharing a window spread their replacements. Without it, identities that
-    // die fill the table for good: a regenerated header, or every header under
-    // a container's overlay, whose device number changes with each mount. Each
-    // later lookup then falls back to a memo file.
+    // die, such as every regenerated header's, fill the table for good, and
+    // each later lookup falls back to a memo file.
     TableSlot& victim = Slot(key, key.bytes[4] % kProbeCount);
     uint32_t expected = kCommitted;
     if (!__atomic_compare_exchange_n(&victim.state, &expected, kWriting, false,
@@ -269,12 +277,22 @@ std::optional<std::string> HashFileMemoized(const std::string& path,
 std::optional<std::string> HashFileMemoizedAt(const std::string& path,
                                               const std::string& memo_dir,
                                               int64_t now_unix_ns) {
-  const std::optional<FileIdentity> before = StatIdentity(path);
-  if (!before) return HashFile(path);
+  // The identity names the file by path instead of device, so a relative path
+  // is keyed by the absolute path it resolves to: from another directory the
+  // same spelling is another file.
+  std::string absolute_path = path;
+  if (path.empty() || path.front() != '/') {
+    const std::string cwd = util::CurrentDir();
+    if (path.empty() || cwd.empty()) return HashFile(path);
+    absolute_path = cwd + "/" + path;
+  }
+  const uint64_t path_digest = PathDigest(absolute_path);
+  const std::optional<FileIdentity> before = StatIdentity(absolute_path, path_digest);
+  if (!before) return HashFile(absolute_path);
 
   const bool settled = now_unix_ns - before->mtime_ns >= kUnsettledWindowNs &&
                        now_unix_ns - before->ctime_ns >= kUnsettledWindowNs;
-  if (!settled) return HashFile(path);
+  if (!settled) return HashFile(absolute_path);
 
   const MemoKey key = MemoKeyFor(*before);
   DigestTable& table = TableFor(memo_dir);
@@ -289,12 +307,12 @@ std::optional<std::string> HashFileMemoizedAt(const std::string& path,
     }
   }
 
-  auto digest = HashFile(path);
+  auto digest = HashFile(absolute_path);
   if (!digest) return std::nullopt;
 
   // A path renamed onto, or a file rewritten, while it was being hashed would
   // otherwise store the new contents' digest under the old identity.
-  if (StatIdentity(path) == before && !table.Store(*before, key, *digest)) {
+  if (StatIdentity(absolute_path, path_digest) == before && !table.Store(*before, key, *digest)) {
     // Not durable: losing a memo costs one re-hash, while an fsync per header
     // would land on the first lookup after every checkout.
     util::WriteFileAtomic(memo_path, *digest, /*durable=*/false);
