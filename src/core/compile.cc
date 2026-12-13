@@ -39,7 +39,7 @@ namespace {
 
 // Bumped whenever the key derivation or blob layout changes, so old entries are
 // ignored rather than misinterpreted.
-constexpr std::string_view kCacheKeyVersion = "vcache-key-v9";
+constexpr std::string_view kCacheKeyVersion = "vcache-key-v10";
 constexpr std::string_view kPchIdentityVersion = "vcache-pch-identity-v1";
 
 // Runs the compiler unchanged and returns its exit code. The fallback path for
@@ -1087,7 +1087,7 @@ namespace {
 
 // New kinds of entry, so neither changes an existing key: the manifest itself,
 // and the result key of a compile that could not be preprocessed.
-constexpr std::string_view kCxxManifestKeyVersion = "vcache-cxx-manifest-v10";
+constexpr std::string_view kCxxManifestKeyVersion = "vcache-cxx-manifest-v11";
 constexpr std::string_view kCxxDerivedKeyVersion = "vcache-cxx-derived-v1";
 
 // gcc writes a dependency file named by one of these from the preprocessor.
@@ -1905,8 +1905,8 @@ int RunCompile(const std::vector<std::string>& argv, const Config& config,
     if (got.hit) {
       storage::Blob blob;
       const bool blob_decoded = storage::DeserializeHit(got, &blob);
-      // Dependency flags are not in the key, so an entry stored by a compile
-      // without -MD serves this one too, and has no depfile to replay. The
+      // -MD is not in the key, so an entry stored by a compile without it
+      // serves this one too, and has no depfile to replay. The
       // recompile stores one, and the entry then serves both shapes.
       if (blob_decoded && parsed.generates_deps && !parsed.depfile.empty() &&
           !blob.has_depfile) {
@@ -2102,8 +2102,8 @@ int RunCompile(const std::vector<std::string>& argv, const Config& config,
 
   if (!derive_key && !config.recache && key != manifest_unserved_key && try_hit(key, "")) {
     if (pp_recording) {
-      // Never from the entry's stored depfile: the tree that stored it may
-      // have written it with -MMD.
+      // Never from the entry's stored depfile: a compile without -MD may have
+      // stored the entry, with none.
       RecordedInputs read = ReadCxxPreprocessorRunInputs(
           *pp_recording, config, parsed, roots, compiler_id, cwd, cache_dir, memo_dir,
           keyed_pchs, *temp_dir, started_ns);

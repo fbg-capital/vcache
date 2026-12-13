@@ -955,7 +955,11 @@ only where that value is the same, unless the variable is named in
   order, `-MQ`'s quoted for make, or the `-o` path when neither is given. gcc
   orders mixed `-MT` and `-MQ` targets its own way and drops a leading `./`;
   make and ninja read either spelling alike. `-MP`, which adds rules, stays in
-  the key.
+  the key, and so does `-MMD` (or `-MM`, spelled directly or through `-Wp,`),
+  which leaves the system headers out: an entry it stores never serves `-MD`,
+  whose depfile has to list them, nor the reverse. `-MD` alone is not keyed and
+  shares the entry of a compile with no depfile; such an entry has no depfile
+  to replay, so a `-MD` compile misses on it once and stores one.
 - Local root paths. Only the canonical targets participate.
 
 ### Data pulled in behind the preprocessor's back

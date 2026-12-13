@@ -156,7 +156,8 @@ std::optional<std::string> KeyedFileFlagValue(std::string_view arg) {
 }
 
 // Dependency-generation flags. They control side-channel output rather than
-// code generation, so they are handled explicitly and kept out of the key.
+// code generation, so they are handled explicitly; only the ones that change
+// what the depfile says (-MP, and -MM/-MMD) reach the key.
 bool IsDepFlag(std::string_view arg) {
   static constexpr std::string_view kExact[] = {
       "-M", "-MM", "-MD", "-MMD", "-MG", "-MP", "-MF", "-MT", "-MQ",
@@ -464,6 +465,7 @@ CompilerArgs Parse(const std::vector<std::string>& raw_argv) {
   std::string explicit_x;
   bool saw_dep_output_flag = false;   // -MD/-MMD: depfile is a side output
   bool saw_dep_only_flag = false;     // -M/-MM: dependencies replace compilation
+  std::vector<std::string> dep_mode_flags;  // -M, -MM, -MD and -MMD in command-line order
   bool split_dwarf = false;
   std::vector<core::Decision> pending_uncacheable;
 
@@ -497,9 +499,11 @@ CompilerArgs Parse(const std::vector<std::string>& raw_argv) {
         saw_dep_output_flag = true;
         result.generates_deps = true;
         result.dep_args.push_back(arg);
+        dep_mode_flags.push_back(arg);
       } else if (arg == "-M" || arg == "-MM") {
         saw_dep_only_flag = true;
         result.dep_args.push_back(arg);
+        dep_mode_flags.push_back(arg);
       } else if (arg == "-MF") {
         if (i + 1 < result.argv.size()) {
           result.depfile = result.argv[++i];
@@ -838,6 +842,18 @@ CompilerArgs Parse(const std::vector<std::string>& raw_argv) {
     result.depfile = dir.empty() ? base + ".d" : dir + "/" + base + ".d";
   }
   if (!result.depfile.empty()) result.generates_deps = true;
+
+  // -MM and -MMD leave the system headers out of the depfile, which nothing in
+  // the object shows, so an entry stored by one must not serve -MD: make would
+  // never rebuild for a system header. gcc lets -MMD win over -MD in any order
+  // and clang takes the last, so the flags are keyed as given. -MD alone adds
+  // nothing, and shares the entry of a compile with no depfile.
+  const bool depfile_omits_system_headers =
+      std::any_of(dep_mode_flags.begin(), dep_mode_flags.end(),
+                  [](const std::string& flag) { return flag == "-MM" || flag == "-MMD"; });
+  if (depfile_omits_system_headers) {
+    result.key_args.push_back("--vcache-dep-modes=" + util::Join(dep_mode_flags, ","));
+  }
 
   // The language is part of the key: the same preprocessed text compiled as C
   // and as C++ yields different objects.
