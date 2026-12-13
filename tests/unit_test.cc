@@ -4349,6 +4349,28 @@ void TestCompilerArgs() {
   }
   Check(mp_in_key, "-MP is part of the cache key");
 
+  // -MMD leaves the system headers out of the depfile and -MD lists them, so
+  // the two cannot share an entry; -MD still shares one with no depfile at all.
+  {
+    const auto keyed = [](const std::vector<std::string>& dep_flags) {
+      std::vector<std::string> argv{"gcc", "-c", "f.c", "-o", "f.o"};
+      argv.insert(argv.end(), dep_flags.begin(), dep_flags.end());
+      return util::Join(args::Parse(argv).key_args, " ");
+    };
+    const std::string md = keyed({"-MD"});
+    Check(keyed({"-MMD"}) != md, "-MMD and -MD have different keys");
+    Check(keyed({"-Wp,-MMD,f.d"}) != keyed({"-Wp,-MD,f.d"}),
+          "-Wp,-MMD and -Wp,-MD have different keys");
+    CheckEq(keyed({"-Wp,-MMD,f.d"}), keyed({"-MMD"}), "-Wp,-MMD keys as -MMD does");
+    CheckEq(md, keyed({}), "-MD keys as a compile without a depfile does");
+    CheckEq(keyed({"-MD", "-MF", "f.d"}), keyed({"-MD", "-MF", "g.d"}),
+            "the depfile path stays out of the key");
+    Check(keyed({"-MD", "-MMD"}) != md && keyed({"-MMD", "-MD"}) != md,
+          "both flags together never share the -MD entry: gcc and clang pick differently");
+    Check(keyed({"-MD", "-MMD"}) != keyed({"-MMD", "-MD"}),
+          "and their order is keyed, since clang takes the last");
+  }
+
   // -march=native and friends stay cacheable: the parse records them so the
   // compile path can resolve them to a concrete target for the key.
   {
@@ -7332,6 +7354,8 @@ void TestCxxManifest() {
           "the depfile targets are not key material");
   Check(key_args({"g++", "-MD", "-MP", "-c", "a.cc"}) != key_args({"g++", "-MD", "-c", "a.cc"}),
         "-MP, which adds rules to the depfile, is key material");
+  Check(key_args({"g++", "-MMD", "-c", "a.cc"}) != key_args({"g++", "-MD", "-c", "a.cc"}),
+        "-MMD, which leaves system headers out of the depfile, is key material");
   Check(key_args({"g++", "-c", "a.cc"}) != key_args({"g++", "-S", "a.cc"}),
         "-c and -S are told apart");
   CheckEq(key_args({"g++", "-c", "a.cc", "-L/opt/lib"}), key_args({"g++", "-c", "a.cc"}),

@@ -537,6 +537,59 @@ for mt_cc in "${mt_compilers[@]}"; do
 done
 
 # --------------------------------------------------------------------------
+section "3d. whether the depfile lists system headers is part of the key"
+
+# -MD lists the system headers and -MMD leaves them out; the object is the
+# same. Sharing one entry hands the second shape the first one's depfile: an
+# -MD build that make never rebuilds when a system header changes, or an -MMD
+# one that names headers its build did not ask to track. In manifest mode the
+# -MMD compile goes through the preprocessor, so the shared entry is reached
+# once the -MD compile's manifest is warm but stale, hence the header edit.
+mkdir -p "$WORK/sysdeps"
+printf '#include <stdio.h>\n#include "loc.h"\nint sd(void) { return printf("x") + LOC; }\n' \
+  > "$WORK/sysdeps/sd.c"
+sysdeps_compile() {  # $1 compiler, $2 manifest mode, $3 flag form, $4 depfile
+  local compiler=$1 manifest=$2 form=$3 depfile=$4
+  local -a dep
+  case "$form" in
+    -Wp,*) dep=("$form,$depfile") ;;
+    *) dep=("$form" -MF "$depfile") ;;
+  esac
+  ( cd "$WORK/sysdeps" && VCACHE_ROOTS="$WORK/sysdeps=proj" VCACHE_CXX_MANIFEST=$manifest \
+      "$VCACHE" "$compiler" -O2 -c sd.c -o "${depfile%.d}.o" "${dep[@]}" ) 2>/dev/null
+}
+sysdeps_listed() {
+  grep -q 'stdio\.h' "$WORK/sysdeps/$1" && echo listed || echo omitted
+}
+sysdeps_compilers=(gcc)
+command -v clang >/dev/null 2>&1 && sysdeps_compilers+=(clang)
+for sd_cc in "${sysdeps_compilers[@]}"; do
+  for sd_manifest in 0 1; do
+    for sd_pair in "-MMD -MD" "-MD -MMD" "-Wp,-MMD -Wp,-MD" "-Wp,-MD -Wp,-MMD"; do
+      read -r sd_first sd_second <<<"$sd_pair"
+      sd_mode="$sd_cc, manifest mode $sd_manifest, $sd_first then $sd_second"
+      case "$sd_second" in *-MMD) sd_want=omitted ;; *) sd_want=listed ;; esac
+      reset_cache
+      printf '#define LOC 1\n' > "$WORK/sysdeps/loc.h"
+      sysdeps_compile "$sd_cc" "$sd_manifest" -MD seed.d
+      printf '#define LOC 2\n' > "$WORK/sysdeps/loc.h"
+      sysdeps_compile "$sd_cc" "$sd_manifest" "$sd_first" first.d
+      sysdeps_compile "$sd_cc" "$sd_manifest" "$sd_second" second.d
+      check "$sd_mode: the second shape misses" "$(misses)" "3"
+      check "$sd_mode: its depfile lists the system header as the compiler does" \
+        "$(sysdeps_listed second.d)" "$sd_want"
+      sysdeps_compile "$sd_cc" "$sd_manifest" "$sd_second" again.d
+      check "$sd_mode: a repeat hits its own entry" "$(hits)" "1"
+      check "$sd_mode: and replays the same headers" "$(sysdeps_listed again.d)" "$sd_want"
+      sysdeps_compile "$sd_cc" "$sd_manifest" "$sd_first" first-again.d
+      check "$sd_mode: the first shape still hits its own entry" "$(hits)" "2"
+      check "$sd_mode: with its own headers" \
+        "$(sysdeps_listed first-again.d)" "$(sysdeps_listed first.d)"
+    done
+  done
+done
+
+# --------------------------------------------------------------------------
 section "4. correctness: different code must not share an entry"
 
 reset_cache

@@ -78,7 +78,10 @@ Deliberately excluded, and why each matters:
   and `-MQ` values in command-line order, `-MQ`'s quoted as make needs, or the
   `-o` path when neither is given. CMake passes `-MT <object>` on every
   compile, so keying the target would compile a source once for every target
-  that builds it. `-MP` changes which rules the file holds and stays in the key.
+  that builds it. `-MP` changes which rules the file holds and stays in the key,
+  as does `-MMD`/`-MM`, which leaves the system headers out of it: an `-MD`
+  compile served an `-MMD` entry's file would never rebuild when a system
+  header changes.
 
 Where the preprocessed text stops standing in for the compilation, vcache
 declines rather than guesses. `.incbin` is the case that matters in practice: it
