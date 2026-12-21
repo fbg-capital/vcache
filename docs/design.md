@@ -539,7 +539,14 @@ so failed hits cannot keep a torn file the freshest in the store.
 
 Sidecars sit in the shards, so `--trim`, `--clear` and the size budget count
 and evict them like entries, by their own mtime; `GetFile` refreshes it on
-every hit. Eviction is per file: an entry whose sidecar has gone is a failed
+every hit. With `link_outputs_per_path` set, a link also lists the digests of
+each output path's newest stored outputs, under a key derived from the
+canonical path, and removes the outputs that fall off the list; a hit moves
+its output to the front. The list is local and unsynchronised: a list lost to
+eviction or a concurrent update leaves outputs to the size budget, and an
+output removed from under an entry, or under a hit before it clones, costs a
+relink, never a wrong output, since a hit finds every output before it places
+one and hashes each clone. Eviction is per file: an entry whose sidecar has gone is a failed
 hit and a recompile, never a wrong output. Storing a new sidecar runs the
 shard's eviction check, without the scratch sweep, since a sidecar is stored
 before its compile has placed the outputs. They are not fsynced; a lost one

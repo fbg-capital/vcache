@@ -6096,6 +6096,51 @@ check "and publishes the verified binary, not the replacement" \
 check "and leaves no temp file beside the output" \
   "$(find "$WORK/link-one" -name '.vcache-tmp-*' | wc -l | tr -d ' ')" "0"
 
+# Each relink of a changed program stores a new output. With
+# VCACHE_LINK_OUTPUTS_PER_PATH=N an output path keeps its N newest, and the one
+# that falls off is removed; a hit makes its output the newest again, so
+# switching back to a state and then on to a new one drops the other state.
+# An entry whose output was removed is a miss that relinks the right binary.
+make_link_project "$WORK/link-kept" 1
+( cd "$WORK/link-kept" && for v in 1 2 3; do
+    printf 'int helper(void) { return %s; }\n' "$v" > "helper$v.c"
+    gcc -c "helper$v.c" -o "helper$v.o"
+  done ) 2>/dev/null
+link_kept() {  # $1 helper version, then extra environment; prints hit/miss and what the app says
+  ( cd "$WORK/link-kept" && cp "helper$1.o" helper.o && rm -f app && shift && \
+      VCACHE_DIR="$VCACHE_DIR" "$VCACHE" --zero-stats >/dev/null && \
+      env "$@" "$VCACHE" --vcache-root="$PWD=proj" gcc helper.o main.o -o app && \
+      printf '%s %s\n' "$([[ $(hits) == 1 ]] && echo hit || echo miss)" "$(./app)" ) 2>/dev/null
+}
+stored_outputs() { find "$VCACHE_DIR" -type f -name '*.linkout' | wc -l | tr -d ' '; }
+reset_cache
+kept=(VCACHE_LINK_OUTPUTS_PER_PATH=2)
+check "kept outputs: the first state is stored" "$(link_kept 1 "${kept[@]}")" "miss 1"
+check "kept outputs: a second state is stored beside it" "$(link_kept 2 "${kept[@]}")" "miss 2"
+check "kept outputs: two outputs are kept" "$(stored_outputs)" "2"
+check "kept outputs: the first state hits" "$(link_kept 1 "${kept[@]}")" "hit 1"
+check "kept outputs: a third state is stored" "$(link_kept 3 "${kept[@]}")" "miss 3"
+check "kept outputs: and the oldest output is removed, keeping two" "$(stored_outputs)" "2"
+check "kept outputs: the state hit last is still kept" "$(link_kept 1 "${kept[@]}")" "hit 1"
+check "kept outputs: the state whose output was removed relinks" \
+  "$(link_kept 2 "${kept[@]}")" "miss 2"
+check "kept outputs: and its relinked binary is the fresh link's" \
+  "$(cd "$WORK/link-kept" && cp app app-relinked && gcc helper.o main.o -o app-fresh && \
+     cmp -s app-relinked app-fresh && echo same)" "same"
+check "kept outputs: and is then a hit again" "$(link_kept 2 "${kept[@]}")" "hit 2"
+check "kept outputs: still two outputs" "$(stored_outputs)" "2"
+reset_cache
+for v in 1 2 3; do link_kept "$v" >/dev/null; done
+check "kept outputs: by default every output stays until the budget evicts it" \
+  "$(stored_outputs)" "3"
+reset_cache
+link_kept 1 VCACHE_LINK_OUTPUTS_PER_PATH=1 >/dev/null
+check "kept outputs: a read-only hit removes nothing" \
+  "$(link_kept 1 VCACHE_LINK_OUTPUTS_PER_PATH=1 VCACHE_READONLY=1; stored_outputs)" \
+  "$(printf 'hit 1\n1')"
+link_kept 2 VCACHE_LINK_OUTPUTS_PER_PATH=1 VCACHE_READONLY=1 >/dev/null
+check "kept outputs: nor does a read-only miss" "$(stored_outputs)" "1"
+
 # Link inputs are hashed through the file digest memo, keyed by the file's
 # path and identity, once the file has settled: a named archive for the
 # pre-key, and one found through -l when an entry is checked. An archive

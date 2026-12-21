@@ -6165,6 +6165,56 @@ void TestLinkVerifyConfigStats() {
         "show-stats distinguishes link equality, mismatch and verification error");
 }
 
+void TestLinkOutputsPerPathConfig() {
+  Section("link outputs kept per output path: configuration");
+  TempCacheDir cache;
+  std::map<std::string, std::optional<std::string>> saved;
+  for (const std::string name : {"VCACHE_CONFIG", "VCACHE_LINK_OUTPUTS_PER_PATH"}) {
+    const char* value = std::getenv(name.c_str());
+    saved[name] = value ? std::optional<std::string>(value) : std::nullopt;
+    ::unsetenv(name.c_str());
+  }
+  const std::string path = cache.path() + "/config.toml";
+  util::WriteFileAtomic(path, "[vcache]\n");
+  ::setenv("VCACHE_CONFIG", path.c_str(), 1);
+  const auto shows = [](const core::Config& config, const std::string& line) {
+    return core::DescribeConfig(config).find("link outputs:     " + line + "\n") !=
+           std::string::npos;
+  };
+  core::Config config = core::LoadConfig();
+  Check(config.link_outputs_per_path == 0, "every link output is kept by default");
+  Check(shows(config, "every one, until the size budget evicts it"),
+        "show-config says every link output is kept by default");
+  util::WriteFileAtomic(path, "[vcache]\nlink_outputs_per_path = 3\n");
+  config = core::LoadConfig();
+  Check(config.link_outputs_per_path == 3, "TOML sets the outputs kept per path");
+  Check(shows(config, "3 per output path"), "show-config names the outputs kept per path");
+  ::setenv("VCACHE_LINK_OUTPUTS_PER_PATH", "1", 1);
+  Check(core::LoadConfig().link_outputs_per_path == 1,
+          "the environment overrides the TOML outputs kept per path");
+  ::setenv("VCACHE_LINK_OUTPUTS_PER_PATH", "0", 1);
+  Check(core::LoadConfig().link_outputs_per_path == 0,
+          "0 in the environment keeps every link output");
+  for (const char* bad : {"-1", "two", "3x"}) {
+    ::setenv("VCACHE_LINK_OUTPUTS_PER_PATH", bad, 1);
+    config = core::LoadConfig();
+    Check(config.link_outputs_per_path == 3,
+            std::string("a malformed VCACHE_LINK_OUTPUTS_PER_PATH '") + bad +
+                "' keeps the TOML value");
+    Check(!config.warnings.empty(), std::string("a malformed VCACHE_LINK_OUTPUTS_PER_PATH '") +
+                                        bad + "' is warned about");
+  }
+  ::unsetenv("VCACHE_LINK_OUTPUTS_PER_PATH");
+  util::WriteFileAtomic(path, "[vcache]\nlink_outputs_per_path = -2\n");
+  config = core::LoadConfig();
+  Check(config.link_outputs_per_path == 0, "a negative TOML value is ignored");
+  Check(!config.warnings.empty(), "a negative TOML value is warned about");
+  for (const auto& [name, value] : saved) {
+    if (value) ::setenv(name.c_str(), value->c_str(), 1);
+    else ::unsetenv(name.c_str());
+  }
+}
+
 void TestStats() {
   Section("core::Stats reasons");
   using core::Counter;
@@ -8778,6 +8828,7 @@ int main(int argc, char** argv) {
   TestMappedTraceRecords();
   TestLinkVerifyOutputs();
   TestLinkVerifyConfigStats();
+  TestLinkOutputsPerPathConfig();
   TestStats();
   // Writes files too.
   TestRustManifest();

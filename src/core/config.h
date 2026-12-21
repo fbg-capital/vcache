@@ -222,6 +222,9 @@ struct Config {
   // rather than a slow build.
   bool link_cache = false;
   bool link_verify = false;
+  // How many stored outputs each link output path keeps; storing one more
+  // removes the oldest. 0 keeps every output until the size budget evicts it.
+  uint64_t link_outputs_per_path = 0;
 
   // Fail the invocation when a cache layer is broken, as opposed to cold.
   // Off by default: a cache that cannot be reached should slow a build down,

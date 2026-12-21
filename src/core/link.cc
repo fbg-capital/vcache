@@ -272,6 +272,72 @@ bool LinkOutputDigestValid(const std::string& digest) {
          });
 }
 
+// The stored outputs of one output path, newest first. Every relink of a
+// changed program stores a new output, content-addressed, and nothing else
+// would remove the old one before the size budget does: a project's full
+// relink adds the size of all its programs again (8.6 GB for dc's 80). With
+// `link_outputs_per_path` set, the list is cut to that many and what falls off
+// is removed, so a relink replaces an old output instead of adding one.
+//
+// The list is local bookkeeping, as the sidecars are, and every way it can be
+// wrong costs a relink and never a wrong output: a removed output makes the
+// entries naming it fail to find it, and a hit finds every output before it
+// places any (MaterializeOutputs); a hit that already found an output but loses
+// it before cloning fails its clone and links; an output already cloned is
+// unaffected. A list lost to eviction or to two concurrent updates leaves its
+// outputs to the size budget, as before this list existed.
+constexpr std::string_view kLinkOutputListHeader = "vcache-linkoutputs-1";
+
+std::string LinkOutputListKey(const std::string& canonical_output) {
+  hash::Hasher h;
+  h.UpdateDelimited(kLinkOutputListHeader);
+  h.UpdateDelimited(canonical_output);
+  return h.Hex();
+}
+
+std::string CanonicalLinkOutput(const std::string& output, const RootMap& roots) {
+  return roots.Canonicalize(util::AbsoluteLexical(
+      !output.empty() && output.front() == '/' ? output : util::CurrentDir() + "/" + output));
+}
+
+// Puts `digest` first in the list of `output`'s stored outputs and removes the
+// stored outputs that fall past `kept`.
+void KeepNewestLinkOutputs(storage::DiskStorage* disk, const std::string& output,
+                           const RootMap& roots, const std::string& digest, uint64_t kept) {
+  if (kept == 0 || !LinkOutputDigestValid(digest)) return;
+  const std::string canonical = CanonicalLinkOutput(output, roots);
+  const std::string key = LinkOutputListKey(canonical);
+  std::vector<std::string> digests{digest};
+  std::string stored;
+  storage::Blob list;
+  if (disk->Get(key, &stored) && storage::DeserializeBlob(stored, &list) &&
+      list.has_dep_manifest) {
+    const auto lines = util::Split(list.dep_manifest, '\n', /*skip_empty=*/true);
+    if (!lines.empty() && lines.front() == kLinkOutputListHeader) {
+      if (lines.size() > 1 && lines[1] == digest && lines.size() - 1 <= kept) return;
+      for (size_t i = 1; i < lines.size(); ++i) {
+        if (LinkOutputDigestValid(lines[i]) && lines[i] != digest) digests.push_back(lines[i]);
+      }
+    }
+  }
+  std::vector<std::string> dropped;
+  if (digests.size() > kept) {
+    dropped.assign(digests.begin() + static_cast<std::ptrdiff_t>(kept), digests.end());
+    digests.resize(kept);
+  }
+  storage::Blob updated;
+  updated.dep_manifest =
+      std::string(kLinkOutputListHeader) + "\n" + util::Join(digests, "\n") + "\n";
+  updated.has_dep_manifest = true;
+  // Removing only once the shorter list is written keeps an output this list
+  // still names, should the write fail.
+  if (!disk->Put(key, storage::SerializeBlob(updated))) return;
+  for (const std::string& old : dropped) {
+    disk->RemoveFile(old, kLinkOutputSuffix);
+    VCACHE_LOG("link: removed an older stored output of " + canonical + ": " + old);
+  }
+}
+
 using LinkDepfiles = std::map<std::string, std::string>;
 
 bool SupportedLinkDepPath(const std::string& path) {
@@ -607,6 +673,11 @@ int RunLink(const std::vector<std::string>& argv, const Config& config,
       const Materialized placed = MaterializeOutputs(blob, outputs, &disk, localized);
       if (placed == Materialized::kUnusable) continue;
       if (placed == Materialized::kFailed) break;
+      if (!config.read_only) {
+        for (const storage::BlobFile& f : blob.files) {
+          KeepNewestLinkOutputs(&disk, f.name, roots, f.contents, config.link_outputs_per_path);
+        }
+      }
       if (!blob.stderr_text.empty()) {
         ::fputs(roots.LocalizeText(blob.stderr_text).c_str(), stderr);
       }
@@ -870,6 +941,9 @@ int RunLink(const std::vector<std::string>& argv, const Config& config,
       if (session) session->ReleaseLease(mput.stored);
       media_failed |= ReportCacheMediaErrors(mput.errors, cache_dir);
       RecordCounter(cache_dir, Counter::kStored);
+      for (const storage::BlobFile& f : out_blob.files) {
+        KeepNewestLinkOutputs(&disk, f.name, roots, f.contents, config.link_outputs_per_path);
+      }
       VCACHE_LOG("link stored: pre-key " + pre_key_ms + " ms, link " + link_ms +
                  " ms, inputs " + record_ms + " ms, outputs " + outputs_ms + " ms, total " +
                  util::MillisecondsSince(started) + " ms");

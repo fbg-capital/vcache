@@ -241,6 +241,14 @@ void ApplyTomlFile(const std::string& path, Config* config) {
     }
     if (auto v = TomlBool(*vc, "link_cache")) config->link_cache = *v;
     if (auto v = TomlBool(*vc, "link_verify")) config->link_verify = *v;
+    if (auto v = TomlInt(*vc, "link_outputs_per_path")) {
+      if (*v >= 0) {
+        config->link_outputs_per_path = static_cast<uint64_t>(*v);
+      } else {
+        config->warnings.push_back("vcache.link_outputs_per_path: expected 0 or more, got " +
+                                   std::to_string(*v));
+      }
+    }
     if (auto v = TomlBool(*vc, "cxx_manifest")) config->cxx_manifest = *v;
     if (auto v = TomlBool(*vc, "cxx_manifest_trace")) config->cxx_manifest_trace = *v;
     if (auto v = TomlBool(*vc, "cxx_manifest_absent_deps")) {
@@ -345,6 +353,18 @@ void ApplyEnvironment(Config* config) {
   config->recache = EnvBool("VCACHE_RECACHE", config->recache);
   config->link_cache = EnvBool("VCACHE_LINK_CACHE", config->link_cache);
   config->link_verify = EnvBool("VCACHE_LINK_VERIFY", config->link_verify);
+  if (auto v = Env("VCACHE_LINK_OUTPUTS_PER_PATH")) {
+    char* end = nullptr;
+    errno = 0;
+    const unsigned long long n = std::strtoull(v->c_str(), &end, 10);
+    if (!v->empty() && v->front() != '-' && end != v->c_str() && *end == '\0' &&
+        errno != ERANGE) {
+      config->link_outputs_per_path = n;
+    } else {
+      config->warnings.push_back("VCACHE_LINK_OUTPUTS_PER_PATH: expected 0 or more, got '" +
+                                 *v + "'");
+    }
+  }
 
   if (auto v = Env("VCACHE_INCOMING_PREFIX_MAPS")) {
     if (!ParseIncomingMapPolicy(*v, &config->incoming_map_policy)) {
@@ -655,6 +675,12 @@ std::string DescribeConfig(const Config& config) {
   out << "link verify:      "
       << (!config.link_verify ? "off" : config.link_cache ? "on" : "ignored (link cache off)")
       << "\n";
+  out << "link outputs:     ";
+  if (config.link_outputs_per_path > 0) {
+    out << config.link_outputs_per_path << " per output path\n";
+  } else {
+    out << "every one, until the size budget evicts it\n";
+  }
   out << "daemon:           " << DaemonModeName(config.daemon.mode) << "\n";
   if (config.daemon.mode != DaemonMode::kOff) {
     out << "  single flight:  " << (config.daemon.single_flight ? "on" : "off") << "\n";

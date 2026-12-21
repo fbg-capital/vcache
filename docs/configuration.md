@@ -152,6 +152,7 @@ timeout        = 30                # seconds
 | — | `VCACHE_DISABLE` | — | `false` |
 | `vcache.link_cache` | `VCACHE_LINK_CACHE` | — | `false` |
 | `vcache.link_verify` | `VCACHE_LINK_VERIFY` | — | `false` |
+| `vcache.link_outputs_per_path` | `VCACHE_LINK_OUTPUTS_PER_PATH` | — | `0` (every one) |
 | — | `VCACHE_TRACER` | — | next to the binary |
 | — | `VCACHE_RECACHE` | — | `false` |
 | — | `VCACHE_COMPILER_CHECK` | — | `version` |
@@ -320,6 +321,17 @@ file digest memo (`<dir>/filehash/`, keyed by path, inode, size, mtime and
 ctime, as for a compile's headers), so an archive that every program of a
 project names is hashed once rather than once per link; a file written in the
 last two seconds is hashed in full. The output is always hashed in full.
+
+Every relink of a changed program stores a new output, and by default the old
+ones stay until the size budget evicts them: a project whose full relink is
+8.6 GB of programs adds that much per edit. `VCACHE_LINK_OUTPUTS_PER_PATH=N`
+(TOML `vcache.link_outputs_per_path`) keeps the N newest stored outputs of each
+output path, by canonical path, and removes the rest as a link stores a new
+one; a hit makes its output the newest. Switching back to a state whose output
+was removed relinks it. Choose N at least the number of states a path
+alternates between: every checkout at its own commit that shares the cache
+through `VCACHE_ROOTS`, or by building at one path in a container, holds one.
+`0`, the default, keeps every output.
 
 ### Rust crates rustc links
 
