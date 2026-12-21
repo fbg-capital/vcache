@@ -25,11 +25,20 @@ bool MakeDirs(const std::string& path);
 // rather than publishing more than the user asked for.
 mode_t DefaultFileMode();
 
+// The process umask, read once.
+mode_t ProcessUmask();
+
 // Marks `path` executable the way a linker would have created it: execute for
 // each of owner, group and other that DefaultFileMode() lets read. Adding all
 // three regardless would publish 0711 under umask 077, a binary other users can
 // run but not read.
 bool AddExecuteBitsUnderUmask(const std::string& path);
+
+// Gives `path` the mode a new file gets from a linker: 0777 masked by the
+// umask for an executable, 0666 masked by it otherwise. Execute bits do not
+// follow read bits: under umask 0011 a linker makes 0766. False unless the
+// file then has exactly that mode.
+bool SetCreatedFileMode(const std::string& path, bool executable);
 
 std::optional<std::string> ReadFile(const std::string& path);
 

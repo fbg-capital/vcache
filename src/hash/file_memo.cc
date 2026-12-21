@@ -84,11 +84,8 @@ IdentityPolicy PolicyForFilesystem([[maybe_unused]] int fd, [[maybe_unused]] dev
 #endif
 }
 
-// Every identity field but the path, which only the memo key holds, of the
-// file open on `fd`.
-std::optional<FileIdentity> DescriptorIdentity(int fd, IdentityPolicy policy) {
-  struct stat st;
-  if (::fstat(fd, &st) != 0) return std::nullopt;
+// Every identity field but the path, which only the memo key holds.
+FileIdentity IdentityOf(const struct stat& st, IdentityPolicy policy) {
   FileIdentity id;
   id.device = policy == IdentityPolicy::kDevice ? static_cast<uint64_t>(st.st_dev) : 0;
   id.inode = static_cast<uint64_t>(st.st_ino);
@@ -101,6 +98,29 @@ std::optional<FileIdentity> DescriptorIdentity(int fd, IdentityPolicy policy) {
   id.ctime_ns = ToNs(st.st_ctim);
 #endif
   return id;
+}
+
+// The same, of the file open on `fd`.
+std::optional<FileIdentity> DescriptorIdentity(int fd, IdentityPolicy policy) {
+  struct stat st;
+  if (::fstat(fd, &st) != 0) return std::nullopt;
+  return IdentityOf(st, policy);
+}
+
+// A memo file's contents: opened without blocking and read only if it is a
+// regular file, so a FIFO planted in the memo directory cannot hang a lookup.
+std::optional<std::string> ReadMemoFile(const std::string& path) {
+  const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOCTTY | O_NONBLOCK);
+  if (fd < 0) return std::nullopt;
+  struct stat st;
+  std::optional<std::string> contents;
+  char buffer[kDigestHexLen + 1];
+  if (::fstat(fd, &st) == 0 && S_ISREG(st.st_mode)) {
+    const ssize_t n = ::read(fd, buffer, sizeof(buffer));
+    if (n >= 0) contents = std::string(buffer, static_cast<size_t>(n));
+  }
+  ::close(fd);
+  return contents;
 }
 
 // Set once at startup by a read-only process: memos are read, never written.
@@ -186,11 +206,15 @@ class DigestTable {
     bool created = false;
     int fd = -1;
     if (writable_ && FileSizeLimitAllows(kTableBytes) && util::MakeDirs(memo_dir)) {
-      fd = ::open(path.c_str(), O_RDWR | O_CLOEXEC | O_NOFOLLOW | O_CREAT | O_EXCL, 0600);
+      fd = ::open(path.c_str(), O_RDWR | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK | O_CREAT | O_EXCL,
+                  0600);
       if (fd >= 0) created = true;
     }
     if (fd < 0) {
-      fd = ::open(path.c_str(), (writable_ ? O_RDWR : O_RDONLY) | O_CLOEXEC | O_NOFOLLOW);
+      // Nonblocking: a FIFO in the table's place must not hang the open; the
+      // regular-file check below then refuses it.
+      fd = ::open(path.c_str(),
+                  (writable_ ? O_RDWR : O_RDONLY) | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
     }
     if (fd < 0) return;
     struct stat stat_buffer {};
@@ -366,7 +390,9 @@ std::optional<std::string> HashFileMemoizedAt(const std::string& path,
   // path and hashing it apart could pair one file's identity with another's
   // bytes if a symlink on the path moved between them, and a memo answered
   // without an open would hide a read the caller's tool is now refused.
-  const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOCTTY);
+  // Nonblocking, so a FIFO with no writer cannot hang the open; only a regular
+  // file is read, so a FIFO's or a device's bytes are never consumed.
+  const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOCTTY | O_NONBLOCK);
   if (fd < 0) return std::nullopt;
   struct DescriptorGuard {
     int fd;
@@ -376,6 +402,12 @@ std::optional<std::string> HashFileMemoizedAt(const std::string& path,
       errno = saved_errno;
     }
   } guard{fd};
+  struct stat opened {};
+  if (::fstat(fd, &opened) != 0) return std::nullopt;
+  if (!S_ISREG(opened.st_mode)) {
+    errno = S_ISDIR(opened.st_mode) ? EISDIR : EINVAL;
+    return std::nullopt;
+  }
   const auto hash_descriptor = [fd]() -> std::optional<std::string> {
     Hasher hasher;
     if (!hasher.UpdateDescriptor(fd)) return std::nullopt;
@@ -391,12 +423,9 @@ std::optional<std::string> HashFileMemoizedAt(const std::string& path,
     joined_path = cwd + "/" + path;
   }
   const std::string& absolute_path = joined_path.empty() ? path : joined_path;
-  struct stat opened {};
-  if (::fstat(fd, &opened) != 0) return hash_descriptor();
   const IdentityPolicy policy = PolicyForFilesystem(fd, opened.st_dev);
   if (policy == IdentityPolicy::kNever) return hash_descriptor();
-  std::optional<FileIdentity> before = DescriptorIdentity(fd, policy);
-  if (!before) return hash_descriptor();
+  std::optional<FileIdentity> before = IdentityOf(opened, policy);
 
   const bool settled = now_unix_ns - before->mtime_ns >= kUnsettledWindowNs &&
                        now_unix_ns - before->ctime_ns >= kUnsettledWindowNs;
@@ -407,7 +436,7 @@ std::optional<std::string> HashFileMemoizedAt(const std::string& path,
   DigestTable& table = TableFor(memo_dir);
   if (auto cached = table.Lookup(*before, key)) return cached;
   const std::string memo_path = memo_dir + "/" + key.Hex();
-  if (auto cached = util::ReadFile(memo_path)) {
+  if (auto cached = ReadMemoFile(memo_path)) {
     // Written without fsync, so a crash can leave it empty or, on some
     // filesystems, full of NULs; anything but a whole hex digest is a miss.
     if (IsDigest(*cached)) {

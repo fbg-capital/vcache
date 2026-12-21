@@ -25,6 +25,11 @@ struct LinkTrace {
 
   // Executables that ran, whose content is part of the toolchain identity.
   std::vector<std::string> tools;
+
+  // Paths a process of the link opened to write or create. One of `inputs`
+  // that is gone after the link is the toolchain's own intermediate only if it
+  // is here. Sorted and deduplicated.
+  std::vector<std::string> written;
 };
 
 // The records of a tracer log by kind, each path absolute: the tracer joins a

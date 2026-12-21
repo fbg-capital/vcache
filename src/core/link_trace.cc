@@ -16,6 +16,7 @@
 #include <cstring>
 #include <optional>
 
+#include "core/cxx_manifest.h"
 #include "trace/format.h"
 #include "util/fs.h"
 #include "util/log.h"
@@ -340,17 +341,25 @@ bool ParseTraceLog(const std::string& log_path,
   // in libbfd, lld's in libLLVM -- so what the processes loaded is an input.
   // A file written is kept as one too, as it was before the tracer told the
   // two apart: an intermediate is gone by the time it would be hashed.
-  std::vector<std::string> reads, absent, tools;
+  //
+  // A record keeps its ".." components: "/p/alias/../libX.a" opens the parent
+  // of alias's target, and reducing it to "/p/libX.a" would check a path the
+  // link never read. Only "." and doubled separators go, which never change
+  // what a path names.
+  std::vector<std::string> reads, absent, tools, written;
   const auto keep = [&](const std::vector<std::string>& from, std::vector<std::string>* to) {
     for (const std::string& raw : from) {
-      std::string path = util::AbsoluteLexical(raw);
-      if (IsIgnoredPath(path) || is_output(path)) continue;
+      std::string path = WithoutDotSegments(raw);
+      if (IsIgnoredPath(raw) || IsIgnoredPath(path) || is_output(util::AbsoluteLexical(raw))) {
+        continue;
+      }
       to->push_back(std::move(path));
     }
   };
   keep(records.reads, &reads);
   keep(records.loaded, &reads);
   keep(records.written, &reads);
+  keep(records.written, &written);
   keep(records.absent, &absent);
   keep(records.tools, &tools);
 
@@ -361,6 +370,7 @@ bool ParseTraceLog(const std::string& log_path,
   sort_unique(&reads);
   sort_unique(&absent);
   sort_unique(&tools);
+  sort_unique(&written);
 
   // A path that was both probed-absent and later read is an input, not an
   // absence: the search found it on a later attempt, or it was created during
@@ -372,6 +382,7 @@ bool ParseTraceLog(const std::string& log_path,
   out->inputs = std::move(reads);
   out->absent = std::move(only_absent);
   out->tools = std::move(tools);
+  out->written = std::move(written);
   return true;
 }
 

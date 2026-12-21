@@ -4,6 +4,7 @@
 
 #include <fcntl.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -40,7 +41,7 @@ namespace vcache::core {
 namespace {
 
 // Bumped independently of the compile key: the two never share entries.
-constexpr std::string_view kLinkKeyVersion = "vcache-link-v6";
+constexpr std::string_view kLinkKeyVersion = "vcache-link-v7";
 constexpr std::string_view kLinkManifestHeader = "vcache-linkmanifest-1";
 
 // How many remembered input-states one manifest holds, matching the dependency
@@ -112,12 +113,11 @@ bool ParseLinkManifest(const std::string& text,
   return true;
 }
 
-// The errno of a failed hash that means there is no file content to record:
-// the path is not there, or names a directory or a socket. Any other failure,
-// a refused permission or a read error, leaves bytes the link may use unknown.
-bool InputAbsent(int error) {
-  return error == ENOENT || error == ENOTDIR || error == EISDIR || error == ENXIO;
-}
+// The errno of a failed hash that means the path is not there. Any other
+// failure leaves bytes the link may use unknown: a refused permission, a read
+// error, or a file that is not regular (hash::HashFileMemoized: EISDIR, EINVAL;
+// ENXIO, a socket).
+bool InputAbsent(int error) { return error == ENOENT || error == ENOTDIR; }
 
 // Both halves of the correctness condition. Every recorded input must still
 // hash the same, and every recorded absent path must still be absent.
@@ -144,6 +144,65 @@ bool LinkManifestStillHolds(const LinkManifestEntry& e, const RootMap& roots,
   return true;
 }
 
+// The newer of a file's mtime and ctime: ctime moves too when a file is
+// renamed into place or copied with its mtime kept.
+std::optional<int64_t> LastChangeNs(const std::string& path) {
+  struct stat st;
+  if (::stat(path.c_str(), &st) != 0) return std::nullopt;
+  const auto ns = [](const struct timespec& ts) {
+    return static_cast<int64_t>(ts.tv_sec) * 1'000'000'000 + ts.tv_nsec;
+  };
+  return std::max(ns(st.st_mtim), ns(st.st_ctim));
+}
+
+// When the file at `path` was created, from statx(2); nullopt where the kernel
+// or the filesystem does not report it. The syscall is made directly: glibc
+// before 2.28 has no statx, and its headers no struct statx.
+std::optional<int64_t> BirthNs(const std::string& path) {
+#if defined(__x86_64__)
+  constexpr long kStatxSyscall = 332;
+#elif defined(__aarch64__)
+  constexpr long kStatxSyscall = 291;
+#else
+  constexpr long kStatxSyscall = -1;
+#endif
+  if (kStatxSyscall < 0) return std::nullopt;
+  constexpr unsigned kStatxBtime = 0x800;
+  // struct statx: stx_mask at offset 0, stx_btime (int64 seconds, uint32
+  // nanoseconds) at offset 80, 256 bytes in all.
+  alignas(8) unsigned char buffer[256] = {};
+  if (::syscall(kStatxSyscall, AT_FDCWD, path.c_str(), 0, kStatxBtime, buffer) != 0) {
+    return std::nullopt;
+  }
+  uint32_t mask;
+  int64_t seconds;
+  uint32_t nanoseconds;
+  std::memcpy(&mask, buffer, sizeof(mask));
+  if ((mask & kStatxBtime) == 0) return std::nullopt;
+  std::memcpy(&seconds, buffer + 80, sizeof(seconds));
+  std::memcpy(&nanoseconds, buffer + 88, sizeof(nanoseconds));
+  return seconds * 1'000'000'000 + static_cast<int64_t>(nanoseconds);
+}
+
+using NamedDigests = std::map<std::string, std::optional<std::string>>;
+
+// Whether every named input still hashes as it did for the pre-key: present
+// with the same bytes, or still not there. The linker opened each one some time
+// between, so one that changed or appeared meanwhile may be what it linked, and
+// the key does not describe it.
+bool NamedInputsUnchanged(const NamedDigests& before, const std::string& memo_dir,
+                          std::string* changed) {
+  for (const auto& [path, digest] : before) {
+    const std::optional<std::string> now = hash::HashFileMemoized(path, memo_dir);
+    const bool absent_now = !now && InputAbsent(errno);
+    if (now != digest || (!now && !absent_now)) {
+      *changed = path;
+      return false;
+    }
+  }
+  return true;
+}
+
 // The part of the key that can be computed without running anything.
 //
 // Every executable of a project names the same few archives, and at -O0 -g
@@ -156,11 +215,13 @@ bool LinkManifestStillHolds(const LinkManifestEntry& e, const RootMap& roots,
 // A named input that is not there joins the key as missing, as the link will
 // fail on it. One that is there but cannot be read is declined: its bytes are
 // unknown, so successive versions would all key as missing. Nullopt names it in
-// `unreadable`.
+// `unreadable`. `named_digests` gets what each input hashed to, for the check
+// after the link that it still does (NamedInputsUnchanged).
 std::optional<std::string> ComputePreKey(const args::LinkArgs& parsed, const RootMap& roots,
                                          const CompilerId& driver_id,
-                                         const std::string& memo_dir, std::string* unreadable) {
-  std::map<std::string, std::optional<std::string>> named_digests;
+                                         const std::string& memo_dir, std::string* unreadable,
+                                         NamedDigests* named_digests_out) {
+  NamedDigests& named_digests = *named_digests_out;
   for (const std::string& in : parsed.inputs) {
     auto [it, inserted] = named_digests.try_emplace(in);
     if (!inserted) continue;
@@ -258,7 +319,10 @@ std::optional<std::string> StageVerifiedClone(const std::string& stored,
     VCACHE_LOG("link hit: stored output failed digest verification: " + stored);
     return fail();
   }
-  if (executable && !util::AddExecuteBitsUnderUmask(tmp_path)) return fail();
+  if (!util::SetCreatedFileMode(tmp_path, executable)) {
+    VCACHE_LOG("link hit: cannot give the restored output its mode: " + output);
+    return fail();
+  }
   return tmp_path;
 }
 
@@ -639,8 +703,9 @@ int RunLink(const std::vector<std::string>& argv, const Config& config,
   const std::string memo_dir = hash::FileDigestMemoDir(cache_dir);
   const auto started = std::chrono::steady_clock::now();
   std::string unreadable_input;
+  NamedDigests named_digests;
   const std::optional<std::string> computed_pre_key =
-      ComputePreKey(parsed, roots, driver_id, memo_dir, &unreadable_input);
+      ComputePreKey(parsed, roots, driver_id, memo_dir, &unreadable_input, &named_digests);
   if (!computed_pre_key) {
     RecordDecision(cache_dir, {Reason::kUnreadableSource, unreadable_input});
     return RunPassthrough(argv);
@@ -677,6 +742,9 @@ int RunLink(const std::vector<std::string>& argv, const Config& config,
   load_entries();
 
   std::optional<LinkVerifyCandidate> verify_candidate;
+  // Set when a hit replaced some of the caller's outputs and then failed: only
+  // a real link puts them right, so no later lookup may place outputs again.
+  bool placement_failed = false;
   const auto try_link_hit = [&]() {
     if (cache == nullptr) return false;
     for (size_t i = 0;; ++i) {
@@ -715,7 +783,10 @@ int RunLink(const std::vector<std::string>& argv, const Config& config,
       }
       const Materialized placed = MaterializeOutputs(blob, outputs, &disk, localized);
       if (placed == Materialized::kUnusable) continue;
-      if (placed == Materialized::kFailed) break;
+      if (placed == Materialized::kFailed) {
+        placement_failed = true;
+        break;
+      }
       if (!config.read_only) {
         for (const storage::BlobFile& f : blob.files) {
           KeepNewestLinkOutputs(&disk, f.name, roots, f.contents, config.link_outputs_per_path);
@@ -753,7 +824,8 @@ int RunLink(const std::vector<std::string>& argv, const Config& config,
     return media_failed && config.error_on_cache_media_failure ? kCacheMediaFailureExit : 0;
   }
   auto session = daemon::DaemonClient::OpenCompileSession(config);
-  if (session && config.daemon.single_flight && !config.recache && cache != nullptr) {
+  if (session && config.daemon.single_flight && !config.recache && cache != nullptr &&
+      !placement_failed) {
     const auto cost_key = ComputeCostKey("link", parsed.output, "", parsed.key_args, roots);
     const auto outcome = session->AcquireLease(pre_key,
         daemon::LeaseWaitBoundMs(cache_dir, cost_key));
@@ -804,6 +876,7 @@ int RunLink(const std::vector<std::string>& argv, const Config& config,
     VCACHE_LOG("reserve: daemon unavailable, running unreserved");
   }
   const auto link_started = std::chrono::steady_clock::now();
+  const int64_t link_started_unix_ns = util::NowUnixNs();
   util::ProcResult result = util::Run(argv, opts);
   const std::string link_ms = util::MillisecondsSince(link_started);
   // Same rule as a compile: a link that dies is still a sample, and -flto's
@@ -886,22 +959,49 @@ int RunLink(const std::vector<std::string>& argv, const Config& config,
   }
 
   const auto record_started = std::chrono::steady_clock::now();
+  if (std::string changed; !NamedInputsUnchanged(named_digests, memo_dir, &changed)) {
+    VCACHE_LOG("link: the named input " + changed + " changed during the link; not storing");
+    RecordDecision(cache_dir, {Reason::kLinkInputChanged, changed});
+    return 0;
+  }
   LinkManifestEntry fresh;
   hash::Hasher result_hasher;
   result_hasher.UpdateDelimited(pre_key);
   result_hasher.UpdateDelimited("tools");
-  // A traced file that is there but cannot be read leaves the entry's inputs
-  // unknown, so the link is not stored; one that is gone is skipped, below.
-  const auto unreadable_traced = [&](const std::string& path) {
-    if (InputAbsent(errno)) return false;
-    VCACHE_LOG("link: cannot read the traced input " + path + ": " + std::strerror(errno) +
-               "; not storing");
-    RecordDecision(cache_dir, {Reason::kUnreadableSource, path});
+  // Whether a traced file keeps the link from being stored: by its digest, or
+  // by `error` when it has none. Its bytes must be the ones the link read, so
+  // it must not have changed since the link started. One that is gone may be
+  // skipped only if the link wrote it (an intermediate: collect2's constructor
+  // table, the LTO resolution file, whose next run has another random name);
+  // gone otherwise, the entry would lack an input the link used. A directory
+  // the link probed is not an input, unless it appeared during the link in
+  // place of what was read. Anything else unreadable leaves the inputs unknown.
+  const auto declines = [&](const std::string& path, const std::optional<std::string>& digest,
+                            int error) {
+    std::string why;
+    Reason reason = Reason::kLinkInputChanged;
+    if (digest) {
+      const std::optional<int64_t> changed = LastChangeNs(path);
+      if (changed && *changed < link_started_unix_ns) return false;
+      why = "changed during the link";
+    } else if (InputAbsent(error)) {
+      if (std::binary_search(trace.written.begin(), trace.written.end(), path)) return false;
+      why = "was read by the link and is gone";
+    } else if (error == EISDIR) {
+      const std::optional<int64_t> born = BirthNs(path);
+      if (!born || *born < link_started_unix_ns) return false;
+      why = "became a directory during the link";
+    } else {
+      reason = Reason::kUnreadableSource;
+      why = std::string("cannot be read: ") + std::strerror(error);
+    }
+    VCACHE_LOG("link: the traced input " + path + " " + why + "; not storing");
+    RecordDecision(cache_dir, {reason, path});
     return true;
   };
   for (const std::string& tool : trace.tools) {
     auto digest = hash::HashFileMemoized(tool, memo_dir);
-    if (!digest && unreadable_traced(tool)) return 0;
+    if (declines(tool, digest, errno)) return 0;
     if (!digest) continue;
     fresh.inputs.emplace_back(roots.Canonicalize(tool), *digest);
     result_hasher.UpdateDelimited(roots.Canonicalize(tool));
@@ -926,13 +1026,7 @@ int RunLink(const std::vector<std::string>& argv, const Config& config,
       continue;
     }
     auto digest = hash::HashFileMemoized(in, memo_dir);
-    if (!digest && unreadable_traced(in)) return 0;
-    // A file that is gone by now was an intermediate the toolchain created and
-    // removed -- collect2's constructor table, the LTO resolution file. It
-    // cannot be hashed, and recording it would make the entry unhittable,
-    // because the next run's intermediate has a different random name. This is
-    // what keeps temporary files out of the manifest without a path rule that
-    // would also exclude real inputs.
+    if (declines(in, digest, errno)) return 0;
     if (!digest) continue;
     fresh.inputs.emplace_back(roots.Canonicalize(in), *digest);
     result_hasher.UpdateDelimited(roots.Canonicalize(in));

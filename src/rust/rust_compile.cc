@@ -119,8 +119,9 @@ std::vector<std::string> ScriptWords(const std::string& text) {
 
 }  // namespace
 
-std::string ResolveLinkerIdentity(const args::RustcArgs& parsed, const core::RootMap& roots,
-                                  const std::string& cache_dir) {
+std::optional<std::string> ResolveLinkerIdentity(const args::RustcArgs& parsed,
+                                                 const core::RootMap& roots,
+                                                 const std::string& cache_dir) {
   const std::string memo_dir = hash::FileDigestMemoDir(cache_dir);
   const std::string named = parsed.linker.empty() ? "cc" : parsed.linker;
   hash::Hasher hasher;
@@ -136,23 +137,27 @@ std::string ResolveLinkerIdentity(const args::RustcArgs& parsed, const core::Roo
   std::string described = named;
   std::vector<std::string> specs = SpecsFilesNamed(parsed.linker_args);
   if (!digest) {
-    hasher.UpdateDelimited("unresolved");
-    described += " (not found)";
-  } else {
-    hasher.UpdateDelimited(roots.Canonicalize(*real));
-    hasher.UpdateDelimited(*digest);
-    described += " = " + *real;
-    if (IsScript(*real) && util::FileSize(*real).value_or(0) <= kMaxLinkerScriptBytes) {
-      if (const std::optional<std::string> text = util::ReadFile(*real)) {
-        for (std::string& file : SpecsFilesNamed(ScriptWords(*text))) {
-          specs.push_back(std::move(file));
-        }
+    VCACHE_LOG("rust linker " + named + ": " +
+               (real ? "cannot read " + *real + ": " + std::strerror(errno) : "not found"));
+    return std::nullopt;
+  }
+  hasher.UpdateDelimited(roots.Canonicalize(*real));
+  hasher.UpdateDelimited(*digest);
+  described += " = " + *real;
+  if (IsScript(*real) && util::FileSize(*real).value_or(0) <= kMaxLinkerScriptBytes) {
+    if (const std::optional<std::string> text = util::ReadFile(*real)) {
+      for (std::string& file : SpecsFilesNamed(ScriptWords(*text))) {
+        specs.push_back(std::move(file));
       }
     }
   }
   for (const std::string& file : specs) {
-    const std::optional<std::string> specs_digest =
-        util::FileExists(file) ? hash::HashFileMemoized(file, memo_dir) : std::nullopt;
+    const std::optional<std::string> specs_digest = hash::HashFileMemoized(file, memo_dir);
+    if (!specs_digest && errno != ENOENT && errno != ENOTDIR) {
+      VCACHE_LOG("rust linker " + named + ": cannot read the specs file " + file + ": " +
+                 std::strerror(errno));
+      return std::nullopt;
+    }
     hasher.UpdateDelimited("specs");
     hasher.UpdateDelimited(roots.Canonicalize(file));
     hasher.UpdateDelimited(specs_digest.value_or("absent"));
@@ -173,8 +178,8 @@ using core::RootMap;
 // Both bump together. A hit usually follows a manifest state to its entry key
 // without recomputing it, so an entry key bump alone would still lead an older
 // vcache from a v1 manifest into an entry whose sidecar section it skips.
-constexpr std::string_view kCacheKeyVersion = "vcache-rust-key-v7";
-constexpr std::string_view kManifestKeyVersion = "vcache-rust-manifest-v5";
+constexpr std::string_view kCacheKeyVersion = "vcache-rust-key-v8";
+constexpr std::string_view kManifestKeyVersion = "vcache-rust-manifest-v6";
 
 // Measured on a large Rust workspace's dev build: thresholds of 1, 2 and 4 MiB
 // gave the same warm build, 8 MiB and above a slower one, and the trimmer's
@@ -1035,8 +1040,15 @@ int RunRustCompile(const std::vector<std::string>& argv,
 
   const std::string rustc_fingerprint =
       ResolveRustcFingerprint(parsed.compiler, cache_dir);
-  const std::string linker_identity =
-      parsed.runs_linker() ? ResolveLinkerIdentity(parsed, roots, cache_dir) : std::string();
+  std::string linker_identity;
+  if (parsed.runs_linker()) {
+    const std::optional<std::string> resolved = ResolveLinkerIdentity(parsed, roots, cache_dir);
+    if (!resolved) {
+      core::RecordDecision(cache_dir, Reason::kNoCacheKey);
+      return RunPassthrough(argv);
+    }
+    linker_identity = *resolved;
+  }
 
   const std::optional<std::vector<RustExtern>> externs = HashExterns(parsed, cache_dir);
   if (!externs) {

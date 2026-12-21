@@ -6196,7 +6196,7 @@ void TestLinkOutputsPerPathConfig() {
   ::setenv("VCACHE_LINK_OUTPUTS_PER_PATH", "0", 1);
   Check(core::LoadConfig().link_outputs_per_path == 0,
           "0 in the environment keeps every link output");
-  for (const char* bad : {"-1", " -1", "+2", "0x2", " 2", "two", "3x"}) {
+  for (const char* bad : {"-1", " -1", "+2", "0x2", " 2", "two", "3x", "18446744073709551616"}) {
     ::setenv("VCACHE_LINK_OUTPUTS_PER_PATH", bad, 1);
     config = core::LoadConfig();
     Check(config.link_outputs_per_path == 3,
@@ -6206,16 +6206,33 @@ void TestLinkOutputsPerPathConfig() {
                                         bad + "' is warned about");
   }
   ::unsetenv("VCACHE_LINK_OUTPUTS_PER_PATH");
-  for (const char* bad : {"-2", "+2", "0x2", "1_0", "\"2\""}) {
+  for (const char* bad : {"-2", "\"2\"", "2.0"}) {
     util::WriteFileAtomic(path, std::string("[vcache]\nlink_outputs_per_path = ") + bad + "\n");
     config = core::LoadConfig();
     Check(config.link_outputs_per_path == 0,
-          std::string("a TOML value spelled ") + bad + " is ignored");
-    Check(!config.warnings.empty(),
-          std::string("a TOML value spelled ") + bad + " is warned about");
+          std::string("a TOML value ") + bad + " is ignored");
+    Check(!config.warnings.empty(), std::string("a TOML value ") + bad + " is warned about");
   }
-  util::WriteFileAtomic(path, "[vcache]\nlink_outputs_per_path = 12 # kept\n");
-  Check(core::LoadConfig().link_outputs_per_path == 12, "TOML digits before a comment are read");
+  // Any TOML integer of 0 or more, whatever its spelling; the parser reads the
+  // value, so a multibyte string or a BOM earlier in the file cannot move it.
+  for (const auto& [spelled, value] : std::vector<std::pair<std::string, uint64_t>>{
+           {"+2", 2}, {"0x2", 2}, {"1_0", 10}, {"12 # kept", 12}}) {
+    util::WriteFileAtomic(path, "[vcache]\nlink_outputs_per_path = " + spelled + "\n");
+    Check(core::LoadConfig().link_outputs_per_path == value,
+          "the TOML integer " + spelled + " is read as " + std::to_string(value));
+  }
+  util::WriteFileAtomic(path, "\xef\xbb\xbfvcache = { note = \"\xc3\xa9\xc3\xa9\xc3\xa9\xc3\xa9\", "
+                              "x = 7, link_outputs_per_path = 2 }\n");
+  Check(core::LoadConfig().link_outputs_per_path == 2,
+        "a BOM and multibyte text before the key do not change its value");
+  util::WriteFileAtomic(path, "[vcache]\n");
+  for (const auto& [spelled, value] : std::vector<std::pair<std::string, uint64_t>>{
+           {"0003", 3}, {"18446744073709551615", UINT64_MAX}}) {
+    ::setenv("VCACHE_LINK_OUTPUTS_PER_PATH", spelled.c_str(), 1);
+    Check(core::LoadConfig().link_outputs_per_path == value,
+          "VCACHE_LINK_OUTPUTS_PER_PATH=" + spelled + " is read as " + std::to_string(value));
+  }
+  ::unsetenv("VCACHE_LINK_OUTPUTS_PER_PATH");
   for (const auto& [name, value] : saved) {
     if (value) ::setenv(name.c_str(), value->c_str(), 1);
     else ::unsetenv(name.c_str());
@@ -6701,7 +6718,8 @@ void TestRustLinkerIdentity() {
                                      "--out-dir", "o"};
     argv.insert(argv.end(), extra.begin(), extra.end());
     argv.push_back("src/main.rs");
-    return rust::ResolveLinkerIdentity(args::ParseRustc(argv), roots, cache);
+    return rust::ResolveLinkerIdentity(args::ParseRustc(argv), roots, cache)
+        .value_or("<declined>");
   };
 
   // musl-gcc's shape: a script that runs gcc with a specs file of its own.
@@ -6750,14 +6768,32 @@ void TestRustLinkerIdentity() {
   const char* saved_path = std::getenv("PATH");
   const std::string old_path = saved_path != nullptr ? saved_path : "";
   ::setenv("PATH", bin.c_str(), 1);
-  const std::string unresolved = identity({});
+  CheckEq(identity({}), "<declined>", "with no cc on PATH there is no linker identity");
   install(bin + "/cc", "#!/bin/sh\nexec gcc \"$@\"\n");
   const std::string default_cc = identity({});
-  Check(default_cc != unresolved, "with no -C linker, cc found on PATH is the linker");
+  Check(default_cc != "<declined>", "with no -C linker, cc found on PATH is the linker");
   CheckEq(identity({"-C", "linker=cc"}), default_cc, "-C linker=cc is the default linker");
   install(bin + "/cc", "#!/bin/sh\nexec clang \"$@\"\n");
   Check(identity({}) != default_cc, "a changed cc on PATH is a new linker");
   ::setenv("PATH", old_path.c_str(), 1);
+
+  // A linker that runs but cannot be read (mode 0111) has no identity: two such
+  // binaries under one name would otherwise share one.
+  if (::geteuid() != 0) {
+    ::chmod(plain.c_str(), 0111);
+    CheckEq(identity({"-C", "linker=" + plain}), "<declined>",
+            "an execute-only linker has no identity");
+    ::chmod(plain.c_str(), 0755);
+    const std::string unread_specs = bin + "/unread.specs";
+    util::WriteFileAtomic(unread_specs, "*link:\n+ \n");
+    ::chmod(unread_specs.c_str(), 0);
+    CheckEq(identity({"-C", "linker=" + plain, "-C", "link-arg=-specs=" + unread_specs}),
+            "<declined>", "a specs file that cannot be read leaves no identity");
+    ::chmod(unread_specs.c_str(), 0644);
+    Check(identity({"-C", "linker=" + plain, "-C", "link-arg=-specs=" + bin + "/none.specs"}) !=
+              "<declined>",
+          "a specs file that is not there keys as absent");
+  }
 }
 
 #if defined(__linux__)
@@ -7412,6 +7448,46 @@ void TestFileDigestMemoDescriptor() {
     Check(::chdir(cwd.c_str()) == 0, "test returns to its directory");
     CheckEq(relative.value_or("<missing>"), hash::HashString("relative input"),
             "a relative input under an unsearchable ancestor is hashed");
+  }
+
+  // Only a regular file is hashed. A FIFO is opened without blocking and not
+  // read, so one with no writer cannot hang a lookup; a device is not read, so
+  // /dev/zero cannot either. A FIFO in a memo's or the table's place is
+  // refused the same way.
+  {
+    const std::string fifo = *scratch + "/input.fifo";
+    Check(::mkfifo(fifo.c_str(), 0600) == 0, "test makes a FIFO");
+    errno = 0;
+    const bool fifo_refused = !hash::HashFileMemoizedAt(fifo, memo_dir, settled_now);
+    Check(fifo_refused && errno == EINVAL, "a FIFO has no digest, with EINVAL, and no hang");
+    errno = 0;
+    const bool zero_refused = !hash::HashFileMemoizedAt("/dev/zero", memo_dir, settled_now);
+    Check(zero_refused && errno == EINVAL, "/dev/zero has no digest, with EINVAL, and no hang");
+    errno = 0;
+    const bool directory_refused = !hash::HashFileMemoizedAt(*scratch, memo_dir, settled_now);
+    Check(directory_refused && errno == EISDIR, "a directory has no digest, with EISDIR");
+
+    const std::string fifo_table_dir = *scratch + "/fifo-table";
+    util::MakeDirs(fifo_table_dir);
+    Check(::mkfifo((fifo_table_dir + "/" + hash::file_memo::kTableName).c_str(), 0600) == 0,
+          "test puts a FIFO in the table's place");
+    const std::string plain = *scratch + "/plain.h";
+    util::WriteFileAtomic(plain, "plain\n");
+    hash::SetFileDigestMemoReadOnly(true);
+    CheckEq(hash::HashFileMemoizedAt(plain, fifo_table_dir, settled_now).value_or(""),
+            hash::HashString("plain\n"), "a FIFO table does not hang a read-only lookup");
+    hash::SetFileDigestMemoReadOnly(false);
+    CheckEq(hash::HashFileMemoizedAt(plain, fifo_table_dir, settled_now).value_or(""),
+            hash::HashString("plain\n"), "nor a writable one");
+
+    const std::string fifo_memo_dir = *scratch + "/fifo-memo";
+    util::WriteFileAtomic(fifo_memo_dir + "/" + hash::file_memo::kTableName, "unsupported");
+    struct stat plain_stat {};
+    ::stat(plain.c_str(), &plain_stat);
+    Check(::mkfifo((fifo_memo_dir + "/" + PathMemoKeyHex(plain, plain_stat)).c_str(), 0600) == 0,
+          "test puts a FIFO in a memo file's place");
+    CheckEq(hash::HashFileMemoizedAt(plain, fifo_memo_dir, settled_now).value_or(""),
+            hash::HashString("plain\n"), "a FIFO memo file does not hang a lookup");
   }
 
   CheckEq(hash::testing::FileDigestMemoIdentityFor(0x58465342), "device",

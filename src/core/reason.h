@@ -66,6 +66,7 @@ enum class Reason : uint8_t {
   kInheritedPreload,
   kIncompleteTrace,
   kUntracedLinker,
+  kLinkInputChanged,
   // rustc command lines.
   kNoOutDir,
   kExplicitOutput,
@@ -125,6 +126,7 @@ inline constexpr ReasonInfo kReasons[] = {
     {Reason::kInheritedPreload, Outcome::kUncacheable, "LD_PRELOAD set"},
     {Reason::kIncompleteTrace, Outcome::kUncacheable, "incomplete trace"},
     {Reason::kUntracedLinker, Outcome::kUncacheable, "untraced linker"},
+    {Reason::kLinkInputChanged, Outcome::kUncacheable, "link input changed"},
     {Reason::kNoOutDir, Outcome::kUncacheable, "no --out-dir"},
     {Reason::kExplicitOutput, Outcome::kUncacheable, "explicit -o"},
     {Reason::kNoEmit, Outcome::kUncacheable, "no --emit"},

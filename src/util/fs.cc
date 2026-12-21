@@ -56,14 +56,16 @@ inline struct timespec StatMtime(const struct stat& st) {
 // window cannot leak a zero umask into a child.
 }  // namespace
 
-mode_t DefaultFileMode() {
-  static const mode_t kMode = [] {
+mode_t ProcessUmask() {
+  static const mode_t kUmask = [] {
     const mode_t previous = ::umask(0);
     ::umask(previous);
-    return static_cast<mode_t>(0666 & ~previous);
+    return previous;
   }();
-  return kMode;
+  return kUmask;
 }
+
+mode_t DefaultFileMode() { return static_cast<mode_t>(0666 & ~ProcessUmask()); }
 
 bool AddExecuteBitsUnderUmask(const std::string& path) {
   struct stat st;
@@ -74,6 +76,13 @@ bool AddExecuteBitsUnderUmask(const std::string& path) {
   if (allowed & S_IRGRP) add |= S_IXGRP;
   if (allowed & S_IROTH) add |= S_IXOTH;
   return ::chmod(path.c_str(), (st.st_mode & 07777) | add) == 0;
+}
+
+bool SetCreatedFileMode(const std::string& path, bool executable) {
+  const mode_t mode = static_cast<mode_t>((executable ? 0777 : 0666) & ~ProcessUmask());
+  struct stat st;
+  return ::chmod(path.c_str(), mode) == 0 && ::stat(path.c_str(), &st) == 0 &&
+         (st.st_mode & 07777) == mode;
 }
 
 namespace {

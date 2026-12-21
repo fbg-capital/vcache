@@ -320,10 +320,23 @@ The inputs a link names and the files its trace records are hashed through the
 file digest memo (`<dir>/filehash/`, as for a compile's headers), so an archive
 that every program of a project names is hashed once rather than once per link;
 a file written in the last two seconds is hashed in full. The output is always
-hashed in full. Every input is opened for reading even when its memo answers. A
-named input that is there but cannot be read declines the link (`unreadable
-source`) instead of joining the key as missing, and a traced input that is
-there but cannot be read keeps the link from being stored.
+hashed in full. Every input is opened for reading even when its memo answers,
+and only a regular file is hashed: a FIFO is opened without blocking and never
+read, and a device is not read. A named input that is there but cannot be read,
+or is not a regular file, declines the link (`unreadable source`) instead of
+joining the key as missing.
+
+The linker opens each input some time after vcache hashed it, so a link is
+stored only if, once it has run, every named input still hashes as it did for
+the key (one that was missing is still missing), and every traced input is
+there, unchanged since the link started (`link input changed`). A traced file
+that is gone may be left out only if a process of the link opened it to write
+or create it: an intermediate such as collect2's constructor table or the LTO
+resolution file. A traced directory is a probe, not an input, unless it was
+created during the link. A traced path keeps its `..` components, so
+`dir/alias/../libfoo.a` is checked where the link read it. A hit gives each
+output the mode the linker gives a new file: 0777 masked by the umask for an
+executable, 0666 for the rest.
 
 Every relink of a changed program stores a new output, and by default the old
 ones stay until the size budget evicts them: a project whose full relink is
@@ -361,7 +374,10 @@ link is. Two rules apply instead, on every platform:
   `-specs FILE`, `-specs=FILE` or the `--specs` forms, in `-C link-arg` and
   `-C link-args`, or, when the program is a script, in the script itself.
   That last case is musl-gcc's, which runs gcc with
-  `-specs <prefix>/lib/musl-gcc.specs`. Nothing the driver finds on its own is
+  `-specs <prefix>/lib/musl-gcc.specs`. A linker that is not found or cannot be
+  read (an execute-only binary), or a specs file that is there but cannot be
+  read, leaves no identity: the crate is not cached (`no cache key`), as two
+  such linkers would otherwise share one key. Nothing the driver finds on its own is
   covered: `ld`, crt files, gcc's built-in specs, the compiler a wrapper script
   runs, or the linker `-fuse-ld=` picks. Rebuild with `VCACHE_RECACHE=1` after
   changing one of those, or evict the entry (below).

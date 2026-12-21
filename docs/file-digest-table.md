@@ -6,7 +6,10 @@ device left out on overlayfs and FUSE. Both timestamps must be at least two seco
 old, including on a memo hit. The file is opened for reading once, by the path as
 given; its identity comes from `fstat` on that descriptor, a fresh hash reads that
 descriptor, and the hash is recorded only if a second `fstat` matches the first.
-Manifest validation, absent-path probes and result keys are unchanged.
+The open does not block, and only a regular file is looked up or read: a FIFO
+fails with `EINVAL` without its bytes being taken, a device such as `/dev/zero`
+too, a directory with `EISDIR`. The table and memo files are opened the same
+way and refused unless regular.
 
 ## Identity
 
@@ -27,8 +30,8 @@ answered without opening the file, so a file the caller could no longer read (a
 lost supplementary group leaves its ctime alone) still had a digest; now the open
 fails, with its errno, as the caller's tool would.
 
-The device is the filesystem's choice, made once per device number from `fstatfs`
-on the opened file:
+The device is the filesystem's choice, made from `fstatfs` on the opened file and
+remembered per device number by each thread:
 
 - **overlayfs and FUSE** (podman's fuse-overlayfs, under every dc build): no device.
   Each container's mount gets a new anonymous device number, so with the device in
@@ -65,6 +68,16 @@ reports its own filesystem type, so the image rule above does not apply through
 it. On the host this was measured on, podman's store uses fuse-overlayfs over XFS
 layers without composefs (`use_composefs` is unset, the default false), so lower
 files carry the ctime of their unpacking.
+
+The per-thread memory of a device's filesystem is safe for the processes that
+hash: each compile, link or rustc client is a process of its own that lives for
+one command, and the daemon hashes no file (it schedules, holds leases and
+uploads entries). A device number reused by another mount while one client
+runs is the only way the remembered answer can be stale. Linux overlayfs can
+also report the underlying filesystem's device for a file that is not a
+directory; that file is then classified by the underlying filesystem, whose
+stable device stays in its identity, which is the conservative outcome: it can
+cost a re-hash in each container, never a wrong digest.
 
 Up to `table-v2` the device was dropped everywhere, which also let two read-only
 images with equal metadata answer for each other. `file-digest-memo-v3` and
@@ -160,21 +173,26 @@ memory and lookup work remain bounded.
 
 ## Key compatibility
 
-No result-key or manifest namespace changes: the memo only answers what a file's
-contents hash to. Each identity has its own memo tag and table: the device-free
-one `file-digest-memo-v2` and `table-v2` (version 2), the descriptor-based one
-with the device back off overlayfs and FUSE `file-digest-memo-v3` and `table-v3`
+Each identity has its own memo tag and table: the device-free one
+`file-digest-memo-v2` and `table-v2` (version 2), the descriptor-based one with
+the device back off overlayfs and FUSE `file-digest-memo-v3` and `table-v3`
 (version 3). No binary reads a memo with another identity; older tables and memo
-files go at the next `--trim` after 30 days unwritten. A wrong v2 memo, from the
-symlink race or from two images with equal metadata, could have entered a C/C++
-or Rust manifest state recorded through it. The v3 tag stops such a memo
-answering again; the manifest namespaces are not bumped, since either cause
-needs a race or an image layout not seen where v2 ran, and a bump would empty
-every cache. No released vcache memoised link inputs through a v2 memo, so no
-link state was recorded through one. The complete identity, content digest and
+files go at the next `--trim` after 30 days unwritten.
+
+A wrong v2 memo, from the symlink race or from two images with equal metadata,
+could have entered a C/C++ manifest state, a Rust manifest state or a Rust
+result key recorded through it, and would keep serving after the memo is gone:
+the state names the wrong digest for the bytes the compile read. So the change
+that introduced v3 also bumped `vcache-key-v11` (C/C++ results, which feed the
+C/C++ manifest key and the PCH identities), `vcache-rust-key-v8` and
+`vcache-rust-manifest-v6`, and `vcache-link-v7`: link entries recorded before
+could omit an input the recorder could not read, or reduce a traced `..`
+lexically. Every C/C++, Rust and link entry misses once after the upgrade.
+
+The complete identity, content digest and
 before/after recording checks are preserved. The settling check also applies to
-reads, so a future-clock test entry or a clock rollback cannot bypass it. This
-does not change result keys or dependency discovery. Table representation is
+reads, so a future-clock test entry or a clock rollback cannot bypass it. The
+memo itself changes no result key or dependency discovery. Table representation is
 versioned separately, and legacy memo paths remain unchanged.
 
 ## Measurements and validation

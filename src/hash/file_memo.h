@@ -22,8 +22,10 @@ std::string FileDigestMemoDir(const std::string& cache_dir);
 
 // Same answer as HashFile, read from `memo_dir` when the file's absolute path,
 // device (except on overlayfs and FUSE), inode, size, mtime and ctime match a
-// memo written earlier. The file is opened for reading either way; on failure
-// errno says why (ENOENT for a file that is not there).
+// memo written earlier. The file is opened for reading either way, without
+// blocking, and only a regular file is hashed. On failure errno says why:
+// ENOENT or ENOTDIR for a path that is not there, EISDIR for a directory,
+// EINVAL for any other file that is not regular (a FIFO, a device, a socket).
 std::optional<std::string> HashFileMemoized(const std::string& path,
                                             const std::string& memo_dir);
 

@@ -43,9 +43,12 @@ std::string ResolveRustcFingerprint(const std::string& rustc,
 // the program is a script such as musl-gcc, through a -specs word in the
 // script itself. What the driver finds on its own (ld, crt files, built-in
 // specs, the compiler a script runs) is not covered. Hashes are memoised by
-// file identity under `cache_dir`.
-std::string ResolveLinkerIdentity(const args::RustcArgs& parsed, const core::RootMap& roots,
-                                  const std::string& cache_dir);
+// file identity under `cache_dir`. Nullopt when the program is not found or
+// cannot be read, or a specs file it names is there but cannot be read: two
+// different linkers would then share one identity, so the crate is not cached.
+std::optional<std::string> ResolveLinkerIdentity(const args::RustcArgs& parsed,
+                                                 const core::RootMap& roots,
+                                                 const std::string& cache_dir);
 
 // False when a stored output name could write outside the output directory:
 // empty, a NUL, absolute, or any `..` component. A `.` component is allowed.

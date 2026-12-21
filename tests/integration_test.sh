@@ -1672,6 +1672,34 @@ else
       "$VCACHE" --evict not-a-key >/dev/null 2>&1
       check "--evict refuses what is not a key" "$?" "1"
     fi
+
+    # A linker that runs but cannot be read (mode 0111) has no identity, so its
+    # crate is not cached: replaced by another such binary under the same name,
+    # the new one must run. Before, both keyed as "unresolved".
+    if [[ $(id -u) != 0 ]]; then
+      mkdir -p "$WORK/lk-xonly/src"
+      echo 'fn main() {}' > "$WORK/lk-xonly/src/main.rs"
+      for v in a b; do
+        printf '%s\n' '#include <stdio.h>' '#include <unistd.h>' \
+          "int main(int argc, char **argv) {" \
+          "  FILE *m = fopen(\"$WORK/lk-xonly/ran-$v\", \"w\"); if (m) fclose(m);" \
+          '  argv[0] = "cc"; execvp("cc", argv); return 127;' '}' \
+          > "$WORK/lk-xonly/linker-$v.c"
+        cc "$WORK/lk-xonly/linker-$v.c" -o "$WORK/lk-xonly/linker-$v" 2>/dev/null
+      done
+      lk_xonly() {  # $1 = which linker binary to install
+        cp "$WORK/lk-xonly/linker-$1" "$WORK/lk-xonly/linker"
+        chmod 0111 "$WORK/lk-xonly/linker"
+        rust_link_compile lk-xonly 1 --crate-name lkxonly --crate-type bin \
+          -C "linker=$WORK/lk-xonly/linker" --emit=dep-info,link src/main.rs
+        chmod 0755 "$WORK/lk-xonly/linker"
+      }
+      reset_cache
+      lk_xonly a
+      lk_xonly b
+      check "an execute-only linker replaced under its name runs: its crate is not cached" \
+        "$([[ -e $WORK/lk-xonly/ran-b ]] && echo ran || echo served)" "ran"
+    fi
     [[ "$FAIL" == 0 ]]
   ) && ok "Rust linked crates" || bad "Rust linked crates"
 fi
@@ -6355,6 +6383,111 @@ check "a stored output gone mid-restore leaves the caller's binary in place unti
   "$(cat "$WORK/vanish-report" 2>/dev/null)" "$staged_inode"
 check "and the link that follows gives a working binary and its map" \
   "$("$WORK/link-one/app-staged")$([[ -s $WORK/link-one/app-staged.map ]] && echo +map)" "7+map"
+
+# The linker opens each input some time after vcache hashed it. A driver
+# wrapper first in PATH stands in for whatever changes an input in between: it
+# runs before the real gcc, after vcache's pre-key. The link is stored only if
+# every named input still hashes as it did, and every traced input is there,
+# unchanged since the link started, unless the link wrote it.
+mkdir -p "$WORK/link-race/bin"
+make_link_project "$WORK/link-race" 1
+( cd "$WORK/link-race" && for v in 1 2; do
+    printf 'int helper(void) { return %s; }\n' "$v" > "helper$v.c"
+    gcc -c "helper$v.c" -o "helper$v.o" && ar rcs "libhelper-$v.a" "helper$v.o"
+  done ) 2>/dev/null
+cat > "$WORK/link-race/bin/gcc" <<'RACEEOF'
+#!/bin/sh
+# Around a link (a command with -o, not vcache's version probe): RACE_BEFORE
+# runs before the real gcc, RACE_AFTER after it.
+case " $* " in *" -o "*) link=1 ;; *) link= ;; esac
+[ -n "$link" ] && [ -n "$RACE_BEFORE" ] && sh -c "$RACE_BEFORE"
+/usr/bin/env PATH="$RACE_REAL_PATH" gcc "$@"
+rc=$?
+[ -n "$link" ] && [ -n "$RACE_AFTER" ] && sh -c "$RACE_AFTER"
+exit $rc
+RACEEOF
+chmod +x "$WORK/link-race/bin/gcc"
+# link_race <before> <after> <inputs...>: prints hit or miss and what the app returns.
+link_race() {
+  local before=$1 after=$2
+  shift 2
+  ( cd "$WORK/link-race" && rm -f app && "$VCACHE" --zero-stats >/dev/null && \
+      RACE_BEFORE="$before" RACE_AFTER="$after" RACE_REAL_PATH="$PATH" \
+      PATH="$WORK/link-race/bin:$PATH" "$VCACHE" gcc main.o "$@" -o app && \
+      printf '%s %s\n' "$([[ $(hits) == 1 ]] && echo hit || echo miss)" "$(./app)" ) 2>/dev/null
+}
+reset_cache
+( cd "$WORK/link-race" && rm -f late.o )
+link_race "cp helper1.o late.o" "" late.o >/dev/null
+( cd "$WORK/link-race" && rm -f late.o )
+check "input race: a named input that appears after the key is not stored" \
+  "$(link_race "" "" late.o || echo failed)" "failed"
+reset_cache
+( cd "$WORK/link-race" && cp libhelper-1.a libhelper.a )
+link_race "cp libhelper-2.a libhelper.a" "" libhelper.a >/dev/null
+( cd "$WORK/link-race" && cp libhelper-1.a libhelper.a )
+check "input race: an archive replaced after the key is not stored" \
+  "$(link_race "" "" libhelper.a)" "miss 1"
+reset_cache
+( cd "$WORK/link-race" && cp libhelper-1.a libhelper.a )
+link_race "" "rm -f libhelper.a" -L. -lhelper >/dev/null
+( cd "$WORK/link-race" && cp libhelper-2.a libhelper.a )
+check "input race: an archive read and then deleted is not left out of the entry" \
+  "$(link_race "" "" -L. -lhelper)" "miss 2"
+
+# "/p/alias/../lib" opens the parent of alias's target: the trace keeps the
+# "..", so the entry checks the archive the link read, not "/p/lib".
+mkdir -p "$WORK/link-alias/p" "$WORK/link-alias/sdk/sub"
+ln -sfn "$WORK/link-alias/sdk/sub" "$WORK/link-alias/p/alias"
+cp "$WORK/link-race/libhelper-1.a" "$WORK/link-alias/sdk/libhelper.a"
+reset_cache
+link_race "" "" -L"$WORK/link-alias/p/alias/.." -lhelper >/dev/null
+cp "$WORK/link-race/libhelper-2.a" "$WORK/link-alias/sdk/libhelper.a"
+check "input race: an archive found through alias/.. is checked where the link read it" \
+  "$(link_race "" "" -L"$WORK/link-alias/p/alias/.." -lhelper)" "miss 2"
+
+# Only regular files are hashed: a FIFO is opened without blocking and never
+# read, and a device is not read, so neither can hang vcache or take the
+# linker's bytes, and a link naming one is not cached. The bad linker option
+# ends each link before ld opens its inputs.
+( cd "$WORK/link-race" && rm -f pipe.o && mkfifo pipe.o && "$VCACHE" --zero-stats >/dev/null && \
+    timeout 30 "$VCACHE" gcc main.o pipe.o -Wl,--no-such-option -o app ) >/dev/null 2>&1
+check "a FIFO named input does not hang vcache" "$([[ $? != 124 ]] && echo done)" "done"
+check "and the link is not cached" "$(stat_of "unreadable source")" "1"
+( cd "$WORK/link-race" && ln -sfn /dev/zero zero.o && \
+    timeout 30 "$VCACHE" gcc main.o zero.o -Wl,--no-such-option -o app-zero ) >/dev/null 2>&1
+check "a device named as an input does not hang vcache" "$([[ $? != 124 ]] && echo done)" "done"
+
+# A rename that fails after another output was replaced is a partial
+# publication: no later lookup may place outputs again, and the real link
+# runs. Here the map's destination is a directory, which GNU ld 2.38 and later
+# write the map into.
+reset_cache
+( cd "$WORK/link-one" && rm -rf app-part app-part.map && "$VCACHE" --vcache-root="$PWD=proj" \
+    gcc helper.o main.o -Wl,-Map,app-part.map -o app-part ) 2>/dev/null
+( cd "$WORK/link-one" && rm -f app-part.map && mkdir -p app-part.map/occupied && \
+    VCACHE_LOG="$WORK/link-part.log" "$VCACHE" --vcache-root="$PWD=proj" \
+    gcc helper.o main.o -Wl,-Map,app-part.map -o app-part ) >/dev/null 2>&1
+check "a failed rename of the second output ends in the real link" \
+  "$(grep -c 'cannot rename the verified output' "$WORK/link-part.log") \
+$(grep -c 'link hit on' "$WORK/link-part.log") $(grep -c 'trace: format=' "$WORK/link-part.log") \
+$("$WORK/link-one/app-part")" "1 0 2 7"
+rm -rf "$WORK/link-one/app-part.map"
+
+# A restored output has the mode the linker gives a new file: 0777 masked by
+# the umask for an executable, 0666 for the rest. Execute bits do not follow
+# read bits: under umask 0011 the linker makes 0766.
+reset_cache
+( umask 0011 && cd "$WORK/link-one" && rm -f app-mode app-mode.map && \
+    "$VCACHE" --vcache-root="$PWD=proj" gcc helper.o main.o -Wl,-Map,app-mode.map -o app-mode ) \
+  2>/dev/null
+linked_modes="$(stat -c %a "$WORK/link-one/app-mode") $(stat -c %a "$WORK/link-one/app-mode.map")"
+( umask 0011 && cd "$WORK/link-one" && rm -f app-mode app-mode.map && \
+    "$VCACHE" --vcache-root="$PWD=proj" gcc helper.o main.o -Wl,-Map,app-mode.map -o app-mode ) \
+  2>/dev/null
+check "a hit under umask 0011 restores the modes the linker made" \
+  "$(hits) $(stat -c %a "$WORK/link-one/app-mode") $(stat -c %a "$WORK/link-one/app-mode.map")" \
+  "1 $linked_modes"
 
 # The two guards that decide whether an entry is sound enough to store are
 # worth breaking on purpose. A guard that has never been seen to fire is
