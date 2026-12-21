@@ -6196,7 +6196,7 @@ void TestLinkOutputsPerPathConfig() {
   ::setenv("VCACHE_LINK_OUTPUTS_PER_PATH", "0", 1);
   Check(core::LoadConfig().link_outputs_per_path == 0,
           "0 in the environment keeps every link output");
-  for (const char* bad : {"-1", "two", "3x"}) {
+  for (const char* bad : {"-1", " -1", "+2", "0x2", " 2", "two", "3x"}) {
     ::setenv("VCACHE_LINK_OUTPUTS_PER_PATH", bad, 1);
     config = core::LoadConfig();
     Check(config.link_outputs_per_path == 3,
@@ -6206,10 +6206,16 @@ void TestLinkOutputsPerPathConfig() {
                                         bad + "' is warned about");
   }
   ::unsetenv("VCACHE_LINK_OUTPUTS_PER_PATH");
-  util::WriteFileAtomic(path, "[vcache]\nlink_outputs_per_path = -2\n");
-  config = core::LoadConfig();
-  Check(config.link_outputs_per_path == 0, "a negative TOML value is ignored");
-  Check(!config.warnings.empty(), "a negative TOML value is warned about");
+  for (const char* bad : {"-2", "+2", "0x2", "1_0", "\"2\""}) {
+    util::WriteFileAtomic(path, std::string("[vcache]\nlink_outputs_per_path = ") + bad + "\n");
+    config = core::LoadConfig();
+    Check(config.link_outputs_per_path == 0,
+          std::string("a TOML value spelled ") + bad + " is ignored");
+    Check(!config.warnings.empty(),
+          std::string("a TOML value spelled ") + bad + " is warned about");
+  }
+  util::WriteFileAtomic(path, "[vcache]\nlink_outputs_per_path = 12 # kept\n");
+  Check(core::LoadConfig().link_outputs_per_path == 12, "TOML digits before a comment are read");
   for (const auto& [name, value] : saved) {
     if (value) ::setenv(name.c_str(), value->c_str(), 1);
     else ::unsetenv(name.c_str());

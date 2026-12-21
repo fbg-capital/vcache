@@ -68,6 +68,38 @@ std::optional<int64_t> TomlInt(const toml::table& t, std::string_view key) {
   return std::nullopt;
 }
 
+// A count spelled as decimal digits and nothing else: no sign, space or base
+// prefix, which strtoull would take (" -1" wraps to the largest count).
+std::optional<uint64_t> ParseDecimalCount(std::string_view text) {
+  if (text.empty() || text.size() > 19) return std::nullopt;
+  uint64_t value = 0;
+  for (const char c : text) {
+    if (c < '0' || c > '9') return std::nullopt;
+    value = value * 10 + static_cast<uint64_t>(c - '0');
+  }
+  return value;
+}
+
+// The value of `key` as the file spells it: toml++ reads +2, 0x2 and 2_0 as
+// integers too, so a setting that must be plain digits checks the spelling.
+std::optional<std::string> TomlSpelling(const std::string& text, const toml::table& t,
+                                        std::string_view key) {
+  const toml::node* node = t.get(key);
+  if (node == nullptr) return std::nullopt;
+  const toml::source_position begin = node->source().begin;
+  if (begin.line == 0 || begin.column == 0) return std::nullopt;
+  size_t line_start = 0;
+  for (toml::source_index line = 1; line < begin.line; ++line) {
+    line_start = text.find('\n', line_start);
+    if (line_start == std::string::npos) return std::nullopt;
+    ++line_start;
+  }
+  const size_t start = line_start + begin.column - 1;
+  if (start >= text.size()) return std::nullopt;
+  const size_t end = text.find_first_of(" \t\r\n#,}]", start);
+  return text.substr(start, end == std::string::npos ? std::string::npos : end - start);
+}
+
 std::vector<std::string> TomlStringArray(const toml::table& t, std::string_view key,
                                          std::vector<std::string>* warnings) {
   std::vector<std::string> out;
@@ -241,12 +273,12 @@ void ApplyTomlFile(const std::string& path, Config* config) {
     }
     if (auto v = TomlBool(*vc, "link_cache")) config->link_cache = *v;
     if (auto v = TomlBool(*vc, "link_verify")) config->link_verify = *v;
-    if (auto v = TomlInt(*vc, "link_outputs_per_path")) {
-      if (*v >= 0) {
-        config->link_outputs_per_path = static_cast<uint64_t>(*v);
+    if (auto spelled = TomlSpelling(*text, *vc, "link_outputs_per_path")) {
+      if (auto n = ParseDecimalCount(*spelled)) {
+        config->link_outputs_per_path = *n;
       } else {
-        config->warnings.push_back("vcache.link_outputs_per_path: expected 0 or more, got " +
-                                   std::to_string(*v));
+        config->warnings.push_back(
+            "vcache.link_outputs_per_path: expected a count of decimal digits, got " + *spelled);
       }
     }
     if (auto v = TomlBool(*vc, "cxx_manifest")) config->cxx_manifest = *v;
@@ -354,15 +386,11 @@ void ApplyEnvironment(Config* config) {
   config->link_cache = EnvBool("VCACHE_LINK_CACHE", config->link_cache);
   config->link_verify = EnvBool("VCACHE_LINK_VERIFY", config->link_verify);
   if (auto v = Env("VCACHE_LINK_OUTPUTS_PER_PATH")) {
-    char* end = nullptr;
-    errno = 0;
-    const unsigned long long n = std::strtoull(v->c_str(), &end, 10);
-    if (!v->empty() && v->front() != '-' && end != v->c_str() && *end == '\0' &&
-        errno != ERANGE) {
-      config->link_outputs_per_path = n;
+    if (auto n = ParseDecimalCount(*v)) {
+      config->link_outputs_per_path = *n;
     } else {
-      config->warnings.push_back("VCACHE_LINK_OUTPUTS_PER_PATH: expected 0 or more, got '" +
-                                 *v + "'");
+      config->warnings.push_back(
+          "VCACHE_LINK_OUTPUTS_PER_PATH: expected a count of decimal digits, got '" + *v + "'");
     }
   }
 

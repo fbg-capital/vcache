@@ -6231,6 +6231,93 @@ sleep 2.2
 check "memoised link inputs: a read-only compile writes no memo" \
   "$(find "$VCACHE_DIR" -path '*/filehash*' 2>/dev/null | wc -l | tr -d ' ')" "0"
 
+# A named input is opened as spelled. In a directory whose ancestor refuses
+# search, a relative object still opens and is hashed; its absolute spelling,
+# which the trace records, cannot be read, so the link is not stored. Before,
+# every version of the object keyed as missing and the second link hit the
+# first's binary.
+if [[ $(id -u) != 0 ]]; then
+  make_link_project "$WORK/link-closed/shut/proj" 1
+  ( cd "$WORK/link-closed/shut/proj" && printf 'int helper(void) { return 2; }\n' > helper2.c && \
+      gcc -c helper2.c -o helper2.o && cp helper.o helper1.o ) 2>/dev/null
+  link_closed() {  # $1 helper version
+    ( cd "$WORK/link-closed/shut/proj" && cp "helper$1.o" helper.o && rm -f app && \
+        "$VCACHE" --zero-stats >/dev/null && chmod 000 "$WORK/link-closed/shut" && \
+        "$VCACHE" gcc helper.o main.o -o app; rc=$?; chmod 755 "$WORK/link-closed/shut"
+        [[ $rc == 0 ]] && printf '%s %s\n' "$([[ $(hits) == 1 ]] && echo hit || echo miss)" \
+          "$(./app)" ) 2>/dev/null
+  }
+  reset_cache
+  sleep 2.2
+  check "unsearchable ancestor: the first link runs" "$(link_closed 1)" "miss 1"
+  check "unsearchable ancestor: a changed object links again" "$(link_closed 2)" "miss 2"
+fi
+
+# A hit stages and verifies every output before replacing any. An output that
+# goes from the store between the first clone and the second (here the map,
+# whose open the shim refuses) leaves the caller's binary as it was, instead of
+# a new binary and an old map, or a lost binary should the relink then fail.
+cat > "$WORK/linkout-vanish.c" <<'VANISHEOF'
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+static int linkout_opens;
+static char watch[4096], report[4096];
+__attribute__((constructor)) static void init(void) {
+  const char *w = getenv("VANISH_WATCH"), *r = getenv("VANISH_REPORT");
+  if (w != NULL) snprintf(watch, sizeof watch, "%s", w);
+  if (r != NULL) snprintf(report, sizeof report, "%s", r);
+  /* RunLink declines a link under an inherited preload. */
+  unsetenv("LD_PRELOAD");
+}
+/* The second stored output vanishes; what the watched output is at that
+   moment goes to the report. */
+static int vanished(const char *path) {
+  size_t n = strlen(path);
+  if (n < 8 || strcmp(path + n - 8, ".linkout") != 0 || linkout_opens++ != 1) return 0;
+  struct stat st;
+  FILE *out = fopen(report, "w");
+  if (out != NULL) {
+    fprintf(out, "%llu\n", stat(watch, &st) == 0 ? (unsigned long long)st.st_ino : 0ULL);
+    fclose(out);
+  }
+  return 1;
+}
+#define OPEN_SHIM(name)                                                 \
+  int name(const char *path, int flags, ...) {                          \
+    int mode = 0;                                                       \
+    if (flags & (O_CREAT | O_TMPFILE)) {                                \
+      va_list ap;                                                       \
+      va_start(ap, flags);                                              \
+      mode = va_arg(ap, int);                                           \
+      va_end(ap);                                                       \
+    }                                                                   \
+    if (vanished(path)) { errno = ENOENT; return -1; }                  \
+    int (*real)(const char *, int, ...) = dlsym(RTLD_NEXT, #name);      \
+    return real(path, flags, mode);                                     \
+  }
+OPEN_SHIM(open)
+OPEN_SHIM(open64)
+VANISHEOF
+gcc -shared -fPIC "$WORK/linkout-vanish.c" -o "$WORK/linkout-vanish.so" -ldl
+reset_cache
+( cd "$WORK/link-one" && rm -f app-staged app-staged.map && "$VCACHE" --vcache-root="$PWD=proj" \
+    gcc helper.o main.o -Wl,-Map,app-staged.map -o app-staged ) 2>/dev/null
+staged_inode=$(stat -c %i "$WORK/link-one/app-staged")
+( cd "$WORK/link-one" && VANISH_WATCH="$PWD/app-staged" VANISH_REPORT="$WORK/vanish-report" \
+    LD_PRELOAD="$WORK/linkout-vanish.so" "$VCACHE" --vcache-root="$PWD=proj" \
+    gcc helper.o main.o -Wl,-Map,app-staged.map -o app-staged ) 2>/dev/null
+check "a stored output gone mid-restore leaves the caller's binary in place until then" \
+  "$(cat "$WORK/vanish-report" 2>/dev/null)" "$staged_inode"
+check "and the link that follows gives a working binary and its map" \
+  "$("$WORK/link-one/app-staged")$([[ -s $WORK/link-one/app-staged.map ]] && echo +map)" "7+map"
+
 # The two guards that decide whether an entry is sound enough to store are
 # worth breaking on purpose. A guard that has never been seen to fire is
 # indistinguishable from one that cannot.

@@ -112,6 +112,13 @@ bool ParseLinkManifest(const std::string& text,
   return true;
 }
 
+// The errno of a failed hash that means there is no file content to record:
+// the path is not there, or names a directory or a socket. Any other failure,
+// a refused permission or a read error, leaves bytes the link may use unknown.
+bool InputAbsent(int error) {
+  return error == ENOENT || error == ENOTDIR || error == EISDIR || error == ENXIO;
+}
+
 // Both halves of the correctness condition. Every recorded input must still
 // hash the same, and every recorded absent path must still be absent.
 bool LinkManifestStillHolds(const LinkManifestEntry& e, const RootMap& roots,
@@ -145,12 +152,24 @@ bool LinkManifestStillHolds(const LinkManifestEntry& e, const RootMap& roots,
 // is remembered by its identity (hash/file_memo.h), as a compile's headers are,
 // so an archive is hashed once and not once per link that names it; one named
 // twice on a command line is hashed once either way.
-std::string ComputePreKey(const args::LinkArgs& parsed, const RootMap& roots,
-                          const CompilerId& driver_id, const std::string& memo_dir) {
+//
+// A named input that is not there joins the key as missing, as the link will
+// fail on it. One that is there but cannot be read is declined: its bytes are
+// unknown, so successive versions would all key as missing. Nullopt names it in
+// `unreadable`.
+std::optional<std::string> ComputePreKey(const args::LinkArgs& parsed, const RootMap& roots,
+                                         const CompilerId& driver_id,
+                                         const std::string& memo_dir, std::string* unreadable) {
   std::map<std::string, std::optional<std::string>> named_digests;
   for (const std::string& in : parsed.inputs) {
     auto [it, inserted] = named_digests.try_emplace(in);
-    if (inserted) it->second = hash::HashFileMemoized(in, memo_dir);
+    if (!inserted) continue;
+    it->second = hash::HashFileMemoized(in, memo_dir);
+    if (!it->second && !InputAbsent(errno)) {
+      VCACHE_LOG("link: cannot read the named input " + in + ": " + std::strerror(errno));
+      *unreadable = in;
+      return std::nullopt;
+    }
   }
   const auto digest_of = [&](const std::string& in) {
     const std::optional<std::string>& digest = named_digests.at(in);
@@ -211,24 +230,26 @@ std::vector<std::string> AllOutputs(const args::LinkArgs& parsed) {
   return out;
 }
 
-// Clones the stored output to a private name beside `output`, verifies the
-// clone and only then renames it into place. Verifying the source and cloning
-// it afterwards would let an eviction or a replacement in between publish bytes
-// that were never checked; a reflink shares the source's extents at the moment
-// of cloning, so hashing the clone checks exactly what is published.
-bool PlaceVerifiedClone(const std::string& stored, const std::string& digest,
-                        const std::string& output, bool executable,
-                        const std::string* localized = nullptr) {
+// Clones the stored output to a private name beside `output` and verifies the
+// clone, returning its name; the caller renames it into place. Verifying the
+// source and cloning it afterwards would let an eviction or a replacement in
+// between publish bytes that were never checked; a reflink shares the source's
+// extents at the moment of cloning, so hashing the clone checks exactly what is
+// published.
+std::optional<std::string> StageVerifiedClone(const std::string& stored,
+                                              const std::string& digest,
+                                              const std::string& output, bool executable,
+                                              const std::string* localized = nullptr) {
   const auto temp = util::CloneToTempBeside(stored, output);
   if (!temp) {
     VCACHE_LOG("link hit: cannot clone " + stored + " beside " + output + ": " +
                std::strerror(errno));
-    return false;
+    return std::nullopt;
   }
   const std::string tmp_path = *temp;
-  const auto fail = [&]() {
+  const auto fail = [&]() -> std::optional<std::string> {
     util::RemoveFile(tmp_path);
-    return false;
+    return std::nullopt;
   };
 
   if (localized && !util::WriteFileAtomic(tmp_path, *localized, /*durable=*/false)) return fail();
@@ -238,12 +259,7 @@ bool PlaceVerifiedClone(const std::string& stored, const std::string& digest,
     return fail();
   }
   if (executable && !util::AddExecuteBitsUnderUmask(tmp_path)) return fail();
-  if (::rename(tmp_path.c_str(), output.c_str()) != 0) {
-    VCACHE_LOG("link hit: cannot rename the verified output into place: " + output +
-               ": " + std::strerror(errno));
-    return fail();
-  }
-  return true;
+  return tmp_path;
 }
 
 }  // namespace
@@ -492,16 +508,36 @@ Materialized MaterializeOutputs(const storage::Blob& blob,
     }
     stored_paths.push_back(std::move(*stored));
   }
+  // Every output is cloned and verified before the first replaces the caller's
+  // file: an output removed from the store meanwhile, by eviction or a trimmed
+  // per-path list, then leaves every caller's file as it was, rather than a new
+  // binary beside an old map and an old binary lost should the relink fail.
+  std::vector<std::string> staged;
+  const auto discard_staged = [&](size_t from) {
+    for (size_t i = from; i < staged.size(); ++i) util::RemoveFile(staged[i]);
+  };
   for (size_t i = 0; i < blob.files.size(); ++i) {
     const storage::BlobFile& f = blob.files[i];
+    std::optional<std::string> temp;
     if (const auto dep = depfiles.find(f.name); dep != depfiles.end()) {
       // These bytes were authenticated before localization; an eviction now
       // cannot change the contents published to the caller.
-      if (!PlaceVerifiedClone(stored_paths[i], hash::HashString(dep->second), f.name,
-                              f.executable, &dep->second)) {
-        return Materialized::kFailed;
-      }
-    } else if (!PlaceVerifiedClone(stored_paths[i], f.contents, f.name, f.executable)) {
+      temp = StageVerifiedClone(stored_paths[i], hash::HashString(dep->second), f.name,
+                                f.executable, &dep->second);
+    } else {
+      temp = StageVerifiedClone(stored_paths[i], f.contents, f.name, f.executable);
+    }
+    if (!temp) {
+      discard_staged(0);
+      return Materialized::kUnusable;
+    }
+    staged.push_back(std::move(*temp));
+  }
+  for (size_t i = 0; i < staged.size(); ++i) {
+    if (::rename(staged[i].c_str(), blob.files[i].name.c_str()) != 0) {
+      VCACHE_LOG("link hit: cannot rename the verified output into place: " +
+                 blob.files[i].name + ": " + std::strerror(errno));
+      discard_staged(i);
       return Materialized::kFailed;
     }
   }
@@ -602,7 +638,14 @@ int RunLink(const std::vector<std::string>& argv, const Config& config,
       ResolveCompilerId(parsed.driver, check_mode, cache_dir, roots);
   const std::string memo_dir = hash::FileDigestMemoDir(cache_dir);
   const auto started = std::chrono::steady_clock::now();
-  const std::string pre_key = ComputePreKey(parsed, roots, driver_id, memo_dir);
+  std::string unreadable_input;
+  const std::optional<std::string> computed_pre_key =
+      ComputePreKey(parsed, roots, driver_id, memo_dir, &unreadable_input);
+  if (!computed_pre_key) {
+    RecordDecision(cache_dir, {Reason::kUnreadableSource, unreadable_input});
+    return RunPassthrough(argv);
+  }
+  const std::string pre_key = *computed_pre_key;
   const std::string pre_key_ms = util::MillisecondsSince(started);
   const std::vector<std::string> outputs = AllOutputs(parsed);
 
@@ -847,8 +890,18 @@ int RunLink(const std::vector<std::string>& argv, const Config& config,
   hash::Hasher result_hasher;
   result_hasher.UpdateDelimited(pre_key);
   result_hasher.UpdateDelimited("tools");
+  // A traced file that is there but cannot be read leaves the entry's inputs
+  // unknown, so the link is not stored; one that is gone is skipped, below.
+  const auto unreadable_traced = [&](const std::string& path) {
+    if (InputAbsent(errno)) return false;
+    VCACHE_LOG("link: cannot read the traced input " + path + ": " + std::strerror(errno) +
+               "; not storing");
+    RecordDecision(cache_dir, {Reason::kUnreadableSource, path});
+    return true;
+  };
   for (const std::string& tool : trace.tools) {
     auto digest = hash::HashFileMemoized(tool, memo_dir);
+    if (!digest && unreadable_traced(tool)) return 0;
     if (!digest) continue;
     fresh.inputs.emplace_back(roots.Canonicalize(tool), *digest);
     result_hasher.UpdateDelimited(roots.Canonicalize(tool));
@@ -873,6 +926,7 @@ int RunLink(const std::vector<std::string>& argv, const Config& config,
       continue;
     }
     auto digest = hash::HashFileMemoized(in, memo_dir);
+    if (!digest && unreadable_traced(in)) return 0;
     // A file that is gone by now was an intermediate the toolchain created and
     // removed -- collect2's constructor table, the LTO resolution file. It
     // cannot be hashed, and recording it would make the entry unhittable,

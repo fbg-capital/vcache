@@ -320,7 +320,10 @@ The inputs a link names and the files its trace records are hashed through the
 file digest memo (`<dir>/filehash/`, as for a compile's headers), so an archive
 that every program of a project names is hashed once rather than once per link;
 a file written in the last two seconds is hashed in full. The output is always
-hashed in full.
+hashed in full. Every input is opened for reading even when its memo answers. A
+named input that is there but cannot be read declines the link (`unreadable
+source`) instead of joining the key as missing, and a traced input that is
+there but cannot be read keeps the link from being stored.
 
 Every relink of a changed program stores a new output, and by default the old
 ones stay until the size budget evicts them: a project whose full relink is
@@ -332,6 +335,12 @@ was removed relinks it. Choose N at least the number of states a path
 alternates between: every checkout at its own commit that shares the cache
 through `VCACHE_ROOTS`, or by building at one path in a container, holds one.
 `0`, the default, keeps every output.
+
+N is best-effort. Two links of one path storing at once can each remove the
+same old output and leave one of theirs off the list, to be evicted by the
+size budget instead; an output whose bytes two paths share can be removed by
+either path's list. Either costs a relink, never a wrong output: a hit finds,
+clones and verifies every output before it replaces any of the caller's files.
 
 ### Rust crates rustc links
 
