@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <chrono>
 #include <cctype>
 #include <cstdio>
 #include <cstdlib>
@@ -24,6 +25,7 @@
 #include "core/manifest.h"
 #include "core/stats.h"
 #include "daemon/client.h"
+#include "hash/file_memo.h"
 #include "hash/hasher.h"
 #include "storage/disk_storage.h"
 #include "storage/storage.h"
@@ -112,10 +114,11 @@ bool ParseLinkManifest(const std::string& text,
 
 // Both halves of the correctness condition. Every recorded input must still
 // hash the same, and every recorded absent path must still be absent.
-bool LinkManifestStillHolds(const LinkManifestEntry& e, const RootMap& roots) {
+bool LinkManifestStillHolds(const LinkManifestEntry& e, const RootMap& roots,
+                            const std::string& memo_dir) {
   for (const auto& [canonical, digest] : e.inputs) {
     const std::string local = roots.Localize(canonical);
-    auto actual = hash::HashFile(local);
+    auto actual = hash::HashFileMemoized(local, memo_dir);
     if (!actual) {
       VCACHE_LOG("link manifest: input is gone: " + local);
       return false;
@@ -135,8 +138,24 @@ bool LinkManifestStillHolds(const LinkManifestEntry& e, const RootMap& roots) {
 }
 
 // The part of the key that can be computed without running anything.
+//
+// Every executable of a project names the same few archives, and at -O0 -g
+// they are large: dc's 80 links name 90 GB between them, and hashing that in
+// full for every link was most of what caching the links cost. A file's digest
+// is remembered by its identity (hash/file_memo.h), as a compile's headers are,
+// so an archive is hashed once and not once per link that names it; one named
+// twice on a command line is hashed once either way.
 std::string ComputePreKey(const args::LinkArgs& parsed, const RootMap& roots,
-                          const CompilerId& driver_id) {
+                          const CompilerId& driver_id, const std::string& memo_dir) {
+  std::map<std::string, std::optional<std::string>> named_digests;
+  for (const std::string& in : parsed.inputs) {
+    auto [it, inserted] = named_digests.try_emplace(in);
+    if (inserted) it->second = hash::HashFileMemoized(in, memo_dir);
+  }
+  const auto digest_of = [&](const std::string& in) {
+    const std::optional<std::string>& digest = named_digests.at(in);
+    return digest ? *digest : std::string("<missing>");
+  };
   hash::Hasher h;
   h.UpdateDelimited(kLinkKeyVersion);
   h.UpdateDelimited(driver_id.fingerprint);
@@ -153,9 +172,8 @@ std::string ComputePreKey(const args::LinkArgs& parsed, const RootMap& roots,
   // Inputs named on the command line are hashed by content here, so a changed
   // object does not even reach the manifest lookup.
   for (const std::string& in : parsed.inputs) {
-    auto digest = hash::HashFile(in);
     h.UpdateDelimited(roots.CanonicalizeText(in));
-    h.UpdateDelimited(digest ? *digest : std::string("<missing>"));
+    h.UpdateDelimited(digest_of(in));
   }
   for (const char* name : kLinkEnvVars) {
     h.UpdateDelimited(name);
@@ -171,9 +189,8 @@ std::string ComputePreKey(const args::LinkArgs& parsed, const RootMap& roots,
       ha.UpdateDelimited(roots.CanonicalizeText(a));
     }
     for (const std::string& in : parsed.inputs) {
-      auto d = hash::HashFile(in);
       hi.UpdateDelimited(roots.CanonicalizeText(in));
-      hi.UpdateDelimited(d ? *d : std::string("<missing>"));
+      hi.UpdateDelimited(digest_of(in));
     }
     VCACHE_LOG("link key groups: driver=" + driver_id.fingerprint.substr(0, 16) +
                " roots=" + roots.Fingerprint() +
@@ -517,7 +534,10 @@ int RunLink(const std::vector<std::string>& argv, const Config& config,
   const std::string check_mode = EnvOr("VCACHE_COMPILER_CHECK", "version");
   const CompilerId driver_id =
       ResolveCompilerId(parsed.driver, check_mode, cache_dir, roots);
-  const std::string pre_key = ComputePreKey(parsed, roots, driver_id);
+  const std::string memo_dir = hash::FileDigestMemoDir(cache_dir);
+  const auto started = std::chrono::steady_clock::now();
+  const std::string pre_key = ComputePreKey(parsed, roots, driver_id, memo_dir);
+  const std::string pre_key_ms = util::MillisecondsSince(started);
   const std::vector<std::string> outputs = AllOutputs(parsed);
 
   VCACHE_LOG("link pre-key " + pre_key + " for " + parsed.output);
@@ -561,7 +581,7 @@ int RunLink(const std::vector<std::string>& argv, const Config& config,
                              &LinkManifestEntry::result_key);
       }
       const LinkManifestEntry& e = entries[i];
-      if (!LinkManifestStillHolds(e, roots)) continue;
+      if (!LinkManifestStillHolds(e, roots, memo_dir)) continue;
       storage::GetResult result = cache->Get(e.result_key);
       media_failed |= ReportCacheMediaErrors(result.errors, cache_dir);
       storage::Blob blob;
@@ -590,7 +610,8 @@ int RunLink(const std::vector<std::string>& argv, const Config& config,
       if (!blob.stderr_text.empty()) {
         ::fputs(roots.LocalizeText(blob.stderr_text).c_str(), stderr);
       }
-      VCACHE_LOG("link hit on " + result.layer);
+      VCACHE_LOG("link hit on " + result.layer + ": pre-key " + pre_key_ms + " ms, total " +
+                 util::MillisecondsSince(started) + " ms");
       RecordCounter(cache_dir, result.layer == "s3" ? Counter::kHitS3
                                                     : Counter::kHitDisk);
       if (manifest_copy.layer != manifest_first_layer && !config.read_only &&
@@ -668,7 +689,9 @@ int RunLink(const std::vector<std::string>& argv, const Config& config,
              config.daemon.mode != DaemonMode::kOff) {
     VCACHE_LOG("reserve: daemon unavailable, running unreserved");
   }
+  const auto link_started = std::chrono::steady_clock::now();
   util::ProcResult result = util::Run(argv, opts);
+  const std::string link_ms = util::MillisecondsSince(link_started);
   // Same rule as a compile: a link that dies is still a sample, and -flto's
   // figure is whatever wait4 reported for the largest waited-for child.
   if (CostRecordsWanted(config)) {
@@ -748,12 +771,13 @@ int RunLink(const std::vector<std::string>& argv, const Config& config,
     return 0;
   }
 
+  const auto record_started = std::chrono::steady_clock::now();
   LinkManifestEntry fresh;
   hash::Hasher result_hasher;
   result_hasher.UpdateDelimited(pre_key);
   result_hasher.UpdateDelimited("tools");
   for (const std::string& tool : trace.tools) {
-    auto digest = hash::HashFile(tool);
+    auto digest = hash::HashFileMemoized(tool, memo_dir);
     if (!digest) continue;
     fresh.inputs.emplace_back(roots.Canonicalize(tool), *digest);
     result_hasher.UpdateDelimited(roots.Canonicalize(tool));
@@ -777,7 +801,7 @@ int RunLink(const std::vector<std::string>& argv, const Config& config,
     if (std::binary_search(named.begin(), named.end(), roots.Canonicalize(in))) {
       continue;
     }
-    auto digest = hash::HashFile(in);
+    auto digest = hash::HashFileMemoized(in, memo_dir);
     // A file that is gone by now was an intermediate the toolchain created and
     // removed -- collect2's constructor table, the LTO resolution file. It
     // cannot be hashed, and recording it would make the entry unhittable,
@@ -796,6 +820,8 @@ int RunLink(const std::vector<std::string>& argv, const Config& config,
   }
   fresh.result_key = result_hasher.Hex();
 
+  const std::string record_ms = util::MillisecondsSince(record_started);
+  const auto outputs_started = std::chrono::steady_clock::now();
   storage::Blob out_blob;
   out_blob.stderr_text = roots.CanonicalizeText(result.stderr_data);
   AppendCostMeta(&out_blob.meta, result.max_rss_kb, result.wall_ms);
@@ -824,6 +850,7 @@ int RunLink(const std::vector<std::string>& argv, const Config& config,
     out_blob.files.push_back({path, *digest, executable});
   }
 
+  const std::string outputs_ms = util::MillisecondsSince(outputs_started);
   if (cache != nullptr) {
     storage::PutResult put = cache->Put(fresh.result_key,
                                         storage::SerializeBlob(out_blob));
@@ -843,6 +870,9 @@ int RunLink(const std::vector<std::string>& argv, const Config& config,
       if (session) session->ReleaseLease(mput.stored);
       media_failed |= ReportCacheMediaErrors(mput.errors, cache_dir);
       RecordCounter(cache_dir, Counter::kStored);
+      VCACHE_LOG("link stored: pre-key " + pre_key_ms + " ms, link " + link_ms +
+                 " ms, inputs " + record_ms + " ms, outputs " + outputs_ms + " ms, total " +
+                 util::MillisecondsSince(started) + " ms");
     } else {
       RecordCounter(cache_dir, Counter::kStoreFailed);
     }

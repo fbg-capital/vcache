@@ -6096,6 +6096,53 @@ check "and publishes the verified binary, not the replacement" \
 check "and leaves no temp file beside the output" \
   "$(find "$WORK/link-one" -name '.vcache-tmp-*' | wc -l | tr -d ' ')" "0"
 
+# Link inputs are hashed through the file digest memo, keyed by the file's
+# path and identity, once the file has settled: a named archive for the
+# pre-key, and one found through -l when an entry is checked. An archive
+# rewritten in place after its digest was memoised, with its size and mtime
+# unchanged, must be hashed again: the relink must miss and give the new
+# binary, never hit on the memoised digest.
+mkdir -p "$WORK/link-memo"
+( cd "$WORK/link-memo"
+  printf '#include <stdio.h>\nint helper(void); int extra(void);\n%s\n' \
+    'int main(void) { printf("%d\n", helper() * 10 + extra()); return 0; }' > main.c
+  gcc -c main.c -o main.o
+  for v in 4 5; do
+    printf 'int helper(void) { return %s; }\n' "$v" > "helper$v.c"
+    gcc -c "helper$v.c" -o helper.o && ar rcs "libhelper-$v.a" helper.o
+  done
+  for v in 1 2; do
+    printf 'int extra(void) { return %s; }\n' "$v" > "extra$v.c"
+    gcc -c "extra$v.c" -o extra.o && ar rcs "libextra-$v.a" extra.o
+  done
+  cp libhelper-4.a libhelper.a && cp libextra-1.a libextra.a ) 2>/dev/null
+link_memo() {
+  ( cd "$WORK/link-memo" && rm -f app && "$VCACHE" --zero-stats >/dev/null && \
+      "$VCACHE" --vcache-root="$PWD=proj" gcc main.o libhelper.a -L. -lextra -o app && \
+      printf '%s %s\n' "$([[ $(hits) == 1 ]] && echo hit || echo miss)" "$(./app)" ) 2>/dev/null
+}
+rewrite_in_place() {  # $1 archive, $2 its new contents: same inode, size and mtime
+  ( cd "$WORK/link-memo" && touch -r "$1" "$1.mtime" && cat "$2" > "$1" && \
+      touch -r "$1.mtime" "$1" ) 2>/dev/null
+}
+reset_cache
+sleep 2.2  # past the memo's unsettled window, so these digests are memoised
+check "memoised link inputs: the first link is stored" "$(link_memo)" "miss 41"
+check "memoised link inputs: the relink hits" "$(link_memo)" "hit 41"
+check "memoised link inputs: the rewrite keeps the archive's size" \
+  "$(cd "$WORK/link-memo" && [[ $(stat -c %s libhelper-4.a) == $(stat -c %s libhelper-5.a) && \
+      $(stat -c %s libextra-1.a) == $(stat -c %s libextra-2.a) ]] && echo same)" "same"
+rewrite_in_place libhelper.a libhelper-5.a
+check "memoised link inputs: a named archive rewritten in place misses" "$(link_memo)" "miss 51"
+rewrite_in_place libextra.a libextra-2.a
+check "memoised link inputs: an archive found through -l rewritten in place misses" \
+  "$(link_memo)" "miss 52"
+sleep 2.2
+check "memoised link inputs: the new state then hits" "$(link_memo)" "hit 52"
+rewrite_in_place libhelper.a libhelper-4.a
+rewrite_in_place libextra.a libextra-1.a
+check "memoised link inputs: the old archives hit the old state" "$(link_memo)" "hit 41"
+
 # The two guards that decide whether an entry is sound enough to store are
 # worth breaking on purpose. A guard that has never been seen to fire is
 # indistinguishable from one that cannot.

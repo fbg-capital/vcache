@@ -315,6 +315,12 @@ and result metadata, but link-output sidecars are deliberately local in this
 version; remote-only link caching is therefore declined. `VCACHE_READONLY=1`
 serves existing local link hits but writes neither metadata nor sidecars.
 
+The inputs a link names and the files its trace records are hashed through the
+file digest memo (`<dir>/filehash/`, keyed by path, inode, size, mtime and
+ctime, as for a compile's headers), so an archive that every program of a
+project names is hashed once rather than once per link; a file written in the
+last two seconds is hashed in full. The output is always hashed in full.
+
 ### Rust crates rustc links
 
 rustc runs the linker itself, so a Rust crate is not traced the way a C or C++
@@ -717,8 +723,8 @@ Statistics live in `<dir>/stats` and are updated under `flock(2)`: one counter
 per line, then one `reason<TAB>name<TAB>count` line per non-zero reason. Older
 versions read only the leading counters, and drop the reason lines when they
 next update the file. Memoised compiler fingerprints live in `<dir>/compilers/`,
-and the digests of rustc `--extern` files and of the files C/C++ manifest
-states list, keyed by absolute path, inode, size, mtime and ctime, in
+and the digests of rustc `--extern` files, of the files C/C++ manifest
+states list and of a link's inputs, keyed by absolute path, inode, size, mtime and ctime, in
 `<dir>/filehash/`. Supported local Linux filesystems use a bounded 3 MiB shared
 digest table there; other platforms and table failures retain individual memo
 files. See [the table protocol](file-digest-table.md) for publication, recovery
