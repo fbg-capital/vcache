@@ -6188,6 +6188,49 @@ rewrite_in_place libhelper.a libhelper-4.a
 rewrite_in_place libextra.a libextra-1.a
 check "memoised link inputs: the old archives hit the old state" "$(link_memo)" "hit 41"
 
+# A memo answers for a file's identity, never for permission to read it: an
+# archive the linker can no longer read must not be served from the memo as a
+# hit. The real link runs, and fails as it would without vcache.
+if [[ $(id -u) != 0 ]]; then
+  sleep 2.2
+  check "memoised link inputs: the settled state hits" "$(link_memo)" "hit 41"
+  chmod 000 "$WORK/link-memo/libhelper.a"
+  ( cd "$WORK/link-memo" && rm -f app && "$VCACHE" --zero-stats >/dev/null && \
+      "$VCACHE" --vcache-root="$PWD=proj" gcc main.o libhelper.a -L. -lextra -o app ) \
+      >/dev/null 2>&1
+  memo_rc=$?
+  check "memoised link inputs: an archive that cannot be read is not a hit" \
+    "$([[ $memo_rc != 0 && $(hits) == 0 && ! -e $WORK/link-memo/app ]] && echo failed)" "failed"
+  chmod 644 "$WORK/link-memo/libhelper.a"
+fi
+
+# Creating the 3 MiB digest table under a smaller RLIMIT_FSIZE would raise
+# SIGXFSZ and kill vcache: a cold link of settled inputs under `ulimit -f`
+# is a plain miss.
+reset_cache
+sleep 2.2
+check "memoised link inputs: a cold link under a 1 MiB file size limit is stored" \
+  "$(ulimit -f 1024; link_memo)" "miss 41"
+check "memoised link inputs: and creates no digest table" \
+  "$([[ -e $VCACHE_DIR/filehash/table-v3 ]] && echo table || echo none)" "none"
+
+# A read-only run looks memos up and writes none, for links and compiles.
+reset_cache
+sleep 2.2
+( cd "$WORK/link-memo" && VCACHE_READONLY=1 "$VCACHE" --vcache-root="$PWD=proj" \
+    gcc main.o libhelper.a -L. -lextra -o app ) >/dev/null 2>&1
+check "memoised link inputs: a read-only link writes no memo" \
+  "$(find "$VCACHE_DIR" -path '*/filehash*' 2>/dev/null | wc -l | tr -d ' ')" "0"
+( cd "$WORK/link-memo" && printf '#define MEMO_RO 1\n' > memo_ro.h && \
+    printf '#include "memo_ro.h"\nint memo_ro(void) { return MEMO_RO; }\n' > memo_ro.c && \
+    VCACHE_CXX_MANIFEST=1 "$VCACHE" gcc -c memo_ro.c -o memo_ro.o ) >/dev/null 2>&1
+rm -rf "$VCACHE_DIR/filehash"
+sleep 2.2
+( cd "$WORK/link-memo" && VCACHE_CXX_MANIFEST=1 VCACHE_READONLY=1 \
+    "$VCACHE" gcc -c memo_ro.c -o memo_ro.o ) >/dev/null 2>&1
+check "memoised link inputs: a read-only compile writes no memo" \
+  "$(find "$VCACHE_DIR" -path '*/filehash*' 2>/dev/null | wc -l | tr -d ' ')" "0"
+
 # The two guards that decide whether an entry is sound enough to store are
 # worth breaking on purpose. A guard that has never been seen to fire is
 # indistinguishable from one that cannot.

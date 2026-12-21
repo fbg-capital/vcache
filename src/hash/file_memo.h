@@ -21,7 +21,9 @@ namespace vcache::hash {
 std::string FileDigestMemoDir(const std::string& cache_dir);
 
 // Same answer as HashFile, read from `memo_dir` when the file's absolute path,
-// inode, size, mtime and ctime match a memo written earlier.
+// device (except on overlayfs and FUSE), inode, size, mtime and ctime match a
+// memo written earlier. The file is opened for reading either way; on failure
+// errno says why (ENOENT for a file that is not there).
 std::optional<std::string> HashFileMemoized(const std::string& path,
                                             const std::string& memo_dir);
 
@@ -30,6 +32,19 @@ std::optional<std::string> HashFileMemoized(const std::string& path,
 std::optional<std::string> HashFileMemoizedAt(const std::string& path,
                                               const std::string& memo_dir,
                                               int64_t now_unix_ns);
+
+// A read-only process (VCACHE_READONLY) reads memos and never writes one, nor
+// creates the memo directory or table.
+void SetFileDigestMemoReadOnly(bool read_only);
+
+namespace testing {
+// Called with "identified" before a file is hashed for its memo, and "hashed"
+// after; tests move files between the two.
+void SetFileDigestMemoPhaseHook(void (*hook)(const char* phase));
+// What identifies a file on the filesystem with this statfs(2) f_type: "device"
+// (and path), "path" alone, or "none" (never memoised).
+std::string FileDigestMemoIdentityFor(uint32_t filesystem_magic);
+}  // namespace testing
 
 // Removes memos not rewritten for `max_age_seconds` and returns how many it
 // removed. A memo is never refreshed on read, so a live one is rewritten from

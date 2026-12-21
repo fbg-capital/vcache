@@ -37,6 +37,10 @@ class Hasher {
   // case the caller must treat the compilation as uncacheable.
   bool UpdateFile(const std::string& path);
 
+  // Streams what remains to be read from an open descriptor. Returns false,
+  // with errno set, if a read fails.
+  bool UpdateDescriptor(int fd);
+
   // Finalises and returns the 64-character lowercase hex digest.
   std::string Hex() const;
 

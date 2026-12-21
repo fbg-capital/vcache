@@ -28,6 +28,7 @@
 #include "daemon/jobserver.h"
 #include "daemon/protocol.h"
 #include "daemon/server.h"
+#include "hash/file_memo.h"
 #include "rust/rust_compile.h"
 #include "storage/chain.h"
 #include "storage/disk_storage.h"
@@ -494,6 +495,7 @@ int main(int argc, char** argv) {
 
   std::vector<std::string> command;
   vcache::core::Config config = vcache::core::LoadConfig();
+  vcache::hash::SetFileDigestMemoReadOnly(config.read_only);
 
   if (masquerading) {
     // Resolve the real compiler on $PATH, skipping this binary so the symlink

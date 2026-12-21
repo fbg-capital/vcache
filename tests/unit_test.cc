@@ -6,6 +6,7 @@
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <sys/file.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/time.h>
 #include <sys/file.h>
@@ -6763,12 +6764,16 @@ void UpdateWithStatFields(hash::Hasher* key, const struct stat& file_stat) {
                                        file_stat.st_ctim.tv_nsec));
 }
 
-// A memo's name: the digest of the delimited tag, the delimited absolute path
-// and the inode, size, mtime and ctime.
+// A memo's name: the digest of the delimited tag, the delimited absolute path,
+// the device (0 on overlayfs and FUSE) and the inode, size, mtime and ctime.
 std::string PathMemoKeyHex(const std::string& absolute_path, const struct stat& file_stat) {
+  struct statfs filesystem {};
+  ::statfs(absolute_path.c_str(), &filesystem);
+  const uint32_t magic = static_cast<uint32_t>(filesystem.f_type);
   hash::Hasher key;
-  key.UpdateDelimited("file-digest-memo-v2");
+  key.UpdateDelimited("file-digest-memo-v3");
   key.UpdateDelimited(absolute_path);
+  key.UpdateU64(magic == 0x794c7630 || magic == 0x65735546 ? 0 : file_stat.st_dev);
   UpdateWithStatFields(&key, file_stat);
   return key.Hex();
 }
@@ -6857,7 +6862,7 @@ void TestFileDigestMemo() {
     ::stat(rlib.c_str(), &rlib_stat);
     CheckEq(memo_files().empty() ? "" : util::BaseName(memo_files().front().path),
             PathMemoKeyHex(rlib, rlib_stat),
-            "a memo is named by the digest of the delimited tag and path and four stat fields");
+            "a memo is named by the digest of the tag, path, device and four stat fields");
   }
 #endif
 
@@ -7011,6 +7016,7 @@ void TestFileDigestTable() {
   damaged("torn digest", [](auto& entry) { entry.digest[0] = 'b'; });
   const std::vector<std::pair<std::string, std::function<void(FileIdentity&)>>> fields = {
       {"path", [](FileIdentity& identity) { ++identity.path_check; }},
+      {"device", [](FileIdentity& identity) { ++identity.device; }},
       {"inode", [](FileIdentity& identity) { ++identity.inode; }},
       {"size", [](FileIdentity& identity) { ++identity.size; }},
       {"mtime", [](FileIdentity& identity) { ++identity.mtime_ns; }},
@@ -7302,6 +7308,165 @@ void TestFileDigestMemoIdentity() {
           "a memo file answers for the same path through a new device");
   CheckEq(values["table-second"], planted,
           "the table answers for the same path through a new device");
+#endif
+}
+
+// The file is opened once: its identity, its bytes and the permission to read
+// it come from one descriptor. Statting and hashing the path apart could pair
+// one file's identity with another's bytes if a symlink on the path moved in
+// between, and a memo answered without opening the file would hide a read the
+// caller is now refused.
+std::string g_memo_swap_link;
+std::string g_memo_swap_to;
+std::string g_memo_swap_back;
+void SwapMemoLinkTarget(const char* phase) {
+  const std::string& target =
+      std::string(phase) == "identified" ? g_memo_swap_to : g_memo_swap_back;
+  const std::string next = g_memo_swap_link + ".next";
+  if (::symlink(target.c_str(), next.c_str()) == 0) {
+    ::rename(next.c_str(), g_memo_swap_link.c_str());
+  }
+}
+
+void TestFileDigestMemoDescriptor() {
+#if defined(__linux__)
+  Section("hash::file digest memo reads one descriptor");
+  auto scratch = util::MakeTempDir("vcache-filehash-descriptor-");
+  Check(scratch.has_value(), "descriptor memo scratch exists");
+  if (!scratch) return;
+  struct ScratchGuard {
+    std::string path;
+    ~ScratchGuard() {
+      ::chmod((path + "/closed").c_str(), 0700);
+      util::RemoveRecursive(path);
+    }
+  } guard{*scratch};
+  const int64_t settled_now = util::NowUnixNs() + 60'000'000'000;
+  const std::string memo_dir = *scratch + "/filehash";
+
+  // The symlink moves to the other file after the identity is read and back
+  // before it is read again: the digest must be the identified file's.
+  const std::string first = *scratch + "/first.a";
+  const std::string second = *scratch + "/second.a";
+  util::WriteFileAtomic(first, "first archive");
+  util::WriteFileAtomic(second, "other archive");
+  const std::string link = *scratch + "/current.a";
+  Check(::symlink(first.c_str(), link.c_str()) == 0, "test links the input to the first file");
+  g_memo_swap_link = link;
+  g_memo_swap_to = second;
+  g_memo_swap_back = first;
+  hash::testing::SetFileDigestMemoPhaseHook(SwapMemoLinkTarget);
+  const std::string during = hash::HashFileMemoizedAt(link, memo_dir, settled_now).value_or("");
+  hash::testing::SetFileDigestMemoPhaseHook(nullptr);
+  CheckEq(during, hash::HashString("first archive"),
+          "a symlink moved during the hash gives the identified file's digest");
+  CheckEq(hash::HashFileMemoizedAt(link, memo_dir, settled_now).value_or(""),
+          hash::HashString("first archive"),
+          "and the memo stored under that identity is the identified file's");
+
+  // A memo hit still opens the file: one that can no longer be read fails.
+  if (::geteuid() != 0) {
+    const std::string locked = *scratch + "/locked.a";
+    util::WriteFileAtomic(locked, "locked archive");
+    CheckEq(hash::HashFileMemoizedAt(locked, memo_dir, settled_now).value_or(""),
+            hash::HashString("locked archive"), "a readable file is memoised");
+    ::chmod(locked.c_str(), 0);
+    errno = 0;
+    const bool refused = !hash::HashFileMemoizedAt(locked, memo_dir, settled_now).has_value();
+    Check(refused && errno == EACCES,
+          "a memoised file that can no longer be read has no digest, with EACCES");
+    // The same with a memo planted for the unreadable file's own identity, as
+    // a lost supplementary group leaves it: its ctime does not move.
+    const std::string unread = *scratch + "/unread.a";
+    util::WriteFileAtomic(unread, "unread archive");
+    ::chmod(unread.c_str(), 0);
+    const std::string planted_dir = *scratch + "/planted-filehash";
+    util::WriteFileAtomic(planted_dir + "/" + hash::file_memo::kTableName, "unsupported");
+    struct stat unread_stat {};
+    ::stat(unread.c_str(), &unread_stat);
+    util::WriteFileAtomic(planted_dir + "/" + PathMemoKeyHex(unread, unread_stat),
+                          std::string(hash::kDigestHexLen, 'a'));
+    errno = 0;
+    const bool unanswered = !hash::HashFileMemoizedAt(unread, planted_dir, settled_now);
+    Check(unanswered && errno == EACCES,
+          "a memo is no answer for a file that cannot be opened for reading");
+
+    // A relative path is opened as spelled, so the directory the process
+    // stands in still serves when an ancestor refuses search; the memo is
+    // keyed by the absolute path all the same.
+    const std::string closed = *scratch + "/closed";
+    const std::string inner = closed + "/inner";
+    util::MakeDirs(inner);
+    util::WriteFileAtomic(inner + "/input.o", "relative input");
+    const std::string cwd = util::CurrentDir();
+    Check(::chdir(inner.c_str()) == 0, "test enters the inner directory");
+    ::chmod(closed.c_str(), 0);
+    const auto relative = hash::HashFileMemoizedAt("input.o", memo_dir, settled_now);
+    ::chmod(closed.c_str(), 0700);
+    Check(::chdir(cwd.c_str()) == 0, "test returns to its directory");
+    CheckEq(relative.value_or("<missing>"), hash::HashString("relative input"),
+            "a relative input under an unsearchable ancestor is hashed");
+  }
+
+  CheckEq(hash::testing::FileDigestMemoIdentityFor(0x58465342), "device",
+          "an XFS file is identified with its device");
+  CheckEq(hash::testing::FileDigestMemoIdentityFor(0x01021994), "device",
+          "a tmpfs file is identified with its device");
+  CheckEq(hash::testing::FileDigestMemoIdentityFor(0x794c7630), "path",
+          "an overlayfs file is identified by its path, not its per-mount device");
+  CheckEq(hash::testing::FileDigestMemoIdentityFor(0x65735546), "path",
+          "a FUSE file is identified by its path, not its per-mount device");
+  for (const uint32_t magic : {0x73717368u, 0xe0f5e1e2u, 0x9660u, 0x28cd3d45u, 0x7275u}) {
+    CheckEq(hash::testing::FileDigestMemoIdentityFor(magic), "none",
+            "a read-only image file is never memoised (f_type " + std::to_string(magic) + ")");
+  }
+
+  // A read-only process reads memos and writes none: no directory, no table.
+  const std::string input = *scratch + "/input.h";
+  util::WriteFileAtomic(input, "#define INPUT 1\n");
+  const std::string fresh = *scratch + "/read-only-filehash";
+  hash::SetFileDigestMemoReadOnly(true);
+  CheckEq(hash::HashFileMemoizedAt(input, fresh, settled_now).value_or(""),
+          hash::HashString("#define INPUT 1\n"), "a read-only lookup hashes the file");
+  Check(!util::FileExists(fresh), "and creates no memo directory");
+  hash::SetFileDigestMemoReadOnly(false);
+  hash::HashFileMemoizedAt(input, fresh, settled_now);
+  const size_t written = util::ListFilesRecursive(fresh).size();
+  Check(written > 0, "a writable lookup stores a memo");
+  const std::string planted(hash::kDigestHexLen, 'a');
+  for (const util::FileEntry& memo : util::ListFilesRecursive(fresh)) {
+    if (util::BaseName(memo.path) != hash::file_memo::kTableName) {
+      util::WriteFileAtomic(memo.path, planted);
+    }
+  }
+  PlantFileMemoTableDigests(fresh + "/" + hash::file_memo::kTableName, planted);
+  hash::SetFileDigestMemoReadOnly(true);
+  CheckEq(hash::HashFileMemoizedAt(input, fresh, settled_now).value_or(""), planted,
+          "a read-only lookup answers from an existing memo");
+  const std::string other = *scratch + "/other.h";
+  util::WriteFileAtomic(other, "#define OTHER 1\n");
+  hash::HashFileMemoizedAt(other, fresh, settled_now);
+  hash::SetFileDigestMemoReadOnly(false);
+  CheckEq(std::to_string(util::ListFilesRecursive(fresh).size()), std::to_string(written),
+          "and a read-only miss writes no memo");
+
+  // Creating the 3 MiB table past RLIMIT_FSIZE would raise SIGXFSZ and kill
+  // the process; under a 1 MiB limit the table is not created.
+  const std::string limited = *scratch + "/limited-filehash";
+  const pid_t child = ::fork();
+  if (child == 0) {
+    struct rlimit limit {1 << 20, 1 << 20};
+    if (::setrlimit(RLIMIT_FSIZE, &limit) != 0) _exit(77);
+    const bool hashed = hash::HashFileMemoizedAt(input, limited, settled_now) ==
+                        std::optional<std::string>(hash::HashString("#define INPUT 1\n"));
+    _exit(hashed ? 0 : 1);
+  }
+  int status = 0;
+  const bool waited = child > 0 && ::waitpid(child, &status, 0) == child;
+  Check(waited && WIFEXITED(status) && WEXITSTATUS(status) == 0,
+        "a lookup under a 1 MiB file size limit returns the digest instead of dying");
+  Check(!util::FileExists(limited + "/" + hash::file_memo::kTableName),
+        "and creates no table it could not fill");
 #endif
 }
 
@@ -8734,6 +8899,7 @@ int main(int argc, char** argv) {
     TestFileDigestMemo();
     TestFileDigestTable();
     TestFileDigestMemoIdentity();
+    TestFileDigestMemoDescriptor();
     return g_fail == 0 ? 0 : 1;
   }
   if (argc == 2 && std::string(argv[1]) == "--session-daemon-startup-probe") {
@@ -8846,6 +9012,7 @@ int main(int argc, char** argv) {
   TestFileDigestMemo();
   TestFileDigestTable();
   TestFileDigestMemoIdentity();
+  TestFileDigestMemoDescriptor();
   TestCxxManifest();
   TestCxxManifestTrace();
   TestCxxAbsentList();

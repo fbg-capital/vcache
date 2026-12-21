@@ -2,6 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "hash/hasher.h"
 
+#include <unistd.h>
+
+#include <cerrno>
 #include <cstdio>
 #include <vector>
 
@@ -56,6 +59,19 @@ bool Hasher::UpdateFile(const std::string& path) {
   }
   ::fclose(f);
   return ok;
+}
+
+bool Hasher::UpdateDescriptor(int fd) {
+  std::vector<char> buf(1 << 20);
+  for (;;) {
+    const ssize_t n = ::read(fd, buf.data(), buf.size());
+    if (n == 0) return true;
+    if (n < 0) {
+      if (errno == EINTR) continue;
+      return false;
+    }
+    Update(buf.data(), static_cast<size_t>(n));
+  }
 }
 
 std::string Hasher::Hex() const {

@@ -1,59 +1,92 @@
 # Shared file digest memo table
 
 `HashFileMemoized` still returns a content digest. Its memo identity is the complete
-path, inode, size, nanosecond mtime and nanosecond ctime tuple. Both timestamps
-must be at least two seconds old, including on a memo hit. A fresh hash is recorded
-only if a second stat matches the identity read before hashing. Manifest validation,
-absent-path probes and result keys are unchanged.
+path, device, inode, size, nanosecond mtime and nanosecond ctime tuple, with the
+device left out on overlayfs and FUSE. Both timestamps must be at least two seconds
+old, including on a memo hit. The file is opened for reading once, by the path as
+given; its identity comes from `fstat` on that descriptor, a fresh hash reads that
+descriptor, and the hash is recorded only if a second `fstat` matches the first.
+Manifest validation, absent-path probes and result keys are unchanged.
 
 ## Identity
 
-The path is the absolute path the lookup stats: a relative path is joined to the
-current directory first, and nothing else is rewritten, so two spellings of one
-file are two identities that each cost a hash once. The memo key is the BLAKE3
-digest of the tag `file-digest-memo-v2`, the path, and the inode, size, mtime and
-ctime; a table slot holds the four stat fields and bytes 8-15 of the key in
-place of the path, so one hash per lookup covers both.
+The path is the path the lookup opened, keyed absolute: a relative path is opened
+as spelled and keyed joined to the current directory, and nothing else is
+rewritten, so two spellings of one file are two identities that each cost a hash
+once. The memo key is the BLAKE3 digest of the tag `file-digest-memo-v3`, the
+path, the device, and the inode, size, mtime and ctime; a table slot holds the
+five stat fields and bytes 8-15 of the key in place of the path, so one hash per
+lookup covers both.
 
-Up to `file-digest-memo-v1` (table `table-v1`) the first field was the device
-number. Every dc build runs in a new podman container whose overlay mount gives
-the same system headers a new device number, so the first hit of each
-translation unit in a fresh container re-hashed every header it included, and
-each container filled the table with identities that never recurred.
+Opening once is what ties the fields to the bytes. Statting the path, hashing it,
+and statting it again (up to `table-v2`) could pair one file's identity with
+another's bytes when a symlink on the path moved to a second file during the hash
+and back before the second stat: neither file changed, so the stats matched and
+the second file's digest was memoised under the first's identity. A memo also
+answered without opening the file, so a file the caller could no longer read (a
+lost supplementary group leaves its ctime alone) still had a digest; now the open
+fails, with its errno, as the caller's tool would.
 
-Dropping the device keeps the memo sound because the remaining fields already
-carry the weight the device number appeared to. A wrong digest needs a file
-whose contents differ from the memoised file's while its path, inode, size,
-mtime and ctime all match:
+The device is the filesystem's choice, made once per device number from `fstatfs`
+on the opened file:
+
+- **overlayfs and FUSE** (podman's fuse-overlayfs, under every dc build): no device.
+  Each container's mount gets a new anonymous device number, so with the device in
+  the identity (`file-digest-memo-v1`, `table-v1`) the first hit of each
+  translation unit in a fresh container re-hashed every header it included, and
+  each container filled the table with identities that never recurred. The owner
+  chose on 2026-12-13 to identify files there by path instead.
+- **squashfs, erofs, iso9660, cramfs and romfs**: never memoised. An image stores
+  its timestamps, and two images built reproducibly can hold different bytes in a
+  file with the same inode, size and times, so no identity tells them apart.
+- **Every other filesystem**: the device is part of the identity. Its device
+  number is stable, and it separates two filesystems mounted in turn at one path
+  that hold an inode with equal size and times.
+
+On overlayfs and FUSE the path stands in for the device. A wrong digest there
+needs a file whose contents differ from the memoised file's while its path, inode,
+size, mtime and ctime all match:
 
 - A file changed in place moves its ctime, which no caller can set: `utimensat`
   restores mtime, never ctime.
 - A file created, renamed or linked onto the path after the memo was written
   has a ctime from that moment. The memo was written at least two seconds after
   the old file's ctime, so the new ctime differs unless the clock went back.
-- A file that already existed somewhere else (another filesystem mounted over
-  the path, a moved symlink in the path) was created by a separate event, and
-  must still match inode, size, mtime and ctime to the nanosecond. Container
-  image layers unpacked at different times differ in ctime.
+- A file from another mount at the same path (another container's image) was
+  created by a separate event and must still match inode, size, mtime and ctime
+  to the nanosecond. Container image layers unpacked at different times differ in
+  ctime.
 
-The device number never excluded the last case either: overlay, FUSE, tmpfs and
-Btrfs subvolumes take anonymous device numbers that the kernel hands out again
-after an unmount, and two containers run one after the other usually see the
-same one. Block-level copies of a filesystem carry identical metadata and
-identical contents together. The path, unlike the device, separates two
-mounted filesystems that both hold an inode with equal size and times.
+The residual risk is the last case when the lower layer keeps its timestamps: an
+overlay or FUSE mount whose lower layer is a fixed-timestamp image (composefs,
+whose metadata is an erofs image, or a squashfs lower layer) with reused inode
+numbers, where two containers mount different images at one path. The overlay
+reports its own filesystem type, so the image rule above does not apply through
+it. On the host this was measured on, podman's store uses fuse-overlayfs over XFS
+layers without composefs (`use_composefs` is unset, the default false), so lower
+files carry the ctime of their unpacking.
+
+Up to `table-v2` the device was dropped everywhere, which also let two read-only
+images with equal metadata answer for each other. `file-digest-memo-v3` and
+`table-v3` replace both; older memos and tables are not read.
+
+A read-only process (`VCACHE_READONLY=1`) looks memos up and writes none: it
+creates no memo directory or table, maps an existing table read-only and writes
+no memo file. A process whose `RLIMIT_FSIZE` is below the table's size does not
+create the table, since growing a file past that limit raises `SIGXFSZ`, which
+kills the process; it uses memo files instead.
 
 ## Storage and publication
 
-`filehash/table-v2` has a 4,096-byte header page followed by 16,384 aligned
+`filehash/table-v3` has a 4,096-byte header page followed by 16,384 aligned
 192-byte slots: 3,149,824 bytes total. The first 32 header bytes contain the
-eight-byte `VCMEMO\r\n` magic, 32-bit version 2, byte-order tag `0x01020304`, header
+eight-byte `VCMEMO\r\n` magic, 32-bit version 3, byte-order tag `0x01020304`, header
 size, slot size, slot count and a zero reserved word. Integer fields use host byte
 order; mismatched byte order or layout is rejected. The remaining header page is
 zero padding. The storage version is independent of cache-key versions.
 
-Each slot has a 32-bit atomic state, a reserved word, the 40-byte identity (path
-check from the key, inode, size, mtime, ctime), the
+Each slot has a 32-bit atomic state, a reserved word, the 48-byte identity (path
+check from the key, device, inode, size, mtime, ctime), the
 64-byte lowercase hex BLAKE3 content digest, a 64-byte hex BLAKE3 checksum of the
 identity bytes followed by the digest, and alignment padding. The first eight hex
 digits of the existing identity memo key choose a bucket; lookup and insertion
@@ -128,10 +161,17 @@ memory and lookup work remain bounded.
 ## Key compatibility
 
 No result-key or manifest namespace changes: the memo only answers what a file's
-contents hash to. The path-based identity has its own memo tag
-(`file-digest-memo-v2`) and table (`table-v2`, version 2), so no binary reads a
-memo with the other identity; `table-v1` and v1 memo files go at the next
-`--trim` after 30 days unwritten. The complete identity, content digest and
+contents hash to. Each identity has its own memo tag and table: the device-free
+one `file-digest-memo-v2` and `table-v2` (version 2), the descriptor-based one
+with the device back off overlayfs and FUSE `file-digest-memo-v3` and `table-v3`
+(version 3). No binary reads a memo with another identity; older tables and memo
+files go at the next `--trim` after 30 days unwritten. A wrong v2 memo, from the
+symlink race or from two images with equal metadata, could have entered a C/C++
+or Rust manifest state recorded through it. The v3 tag stops such a memo
+answering again; the manifest namespaces are not bumped, since either cause
+needs a race or an image layout not seen where v2 ran, and a bump would empty
+every cache. No released vcache memoised link inputs through a v2 memo, so no
+link state was recorded through one. The complete identity, content digest and
 before/after recording checks are preserved. The settling check also applies to
 reads, so a future-clock test entry or a clock rollback cannot bypass it. This
 does not change result keys or dependency discovery. Table representation is

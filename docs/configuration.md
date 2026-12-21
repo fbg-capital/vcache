@@ -317,10 +317,10 @@ version; remote-only link caching is therefore declined. `VCACHE_READONLY=1`
 serves existing local link hits but writes neither metadata nor sidecars.
 
 The inputs a link names and the files its trace records are hashed through the
-file digest memo (`<dir>/filehash/`, keyed by path, inode, size, mtime and
-ctime, as for a compile's headers), so an archive that every program of a
-project names is hashed once rather than once per link; a file written in the
-last two seconds is hashed in full. The output is always hashed in full.
+file digest memo (`<dir>/filehash/`, as for a compile's headers), so an archive
+that every program of a project names is hashed once rather than once per link;
+a file written in the last two seconds is hashed in full. The output is always
+hashed in full.
 
 Every relink of a changed program stores a new output, and by default the old
 ones stay until the size budget evicts them: a project whose full relink is
@@ -736,8 +736,11 @@ per line, then one `reason<TAB>name<TAB>count` line per non-zero reason. Older
 versions read only the leading counters, and drop the reason lines when they
 next update the file. Memoised compiler fingerprints live in `<dir>/compilers/`,
 and the digests of rustc `--extern` files, of the files C/C++ manifest
-states list and of a link's inputs, keyed by absolute path, inode, size, mtime and ctime, in
-`<dir>/filehash/`. Supported local Linux filesystems use a bounded 3 MiB shared
+states list and of a link's inputs, keyed by absolute path, device (except on
+overlayfs and FUSE), inode, size, mtime and ctime, in `<dir>/filehash/`. Files
+on read-only images (squashfs, erofs, iso9660, cramfs, romfs) are always hashed
+in full, and `VCACHE_READONLY=1` reads memos but writes none. Supported local
+Linux filesystems use a bounded 3 MiB shared
 digest table there; other platforms and table failures retain individual memo
 files. See [the table protocol](file-digest-table.md) for publication, recovery
 and storage limits. `vcache --trim` removes memos not rewritten for 30 days, and
@@ -1165,7 +1168,7 @@ earlier compile read, with their digests, the paths it probed and did not find,
 and the key that compile was stored under. A lookup re-hashes the files of each
 state and checks its absent paths are still absent, and serves the first state that
 matches in full; an unchanged file costs a `stat` and a read of its memo,
-because digests are memoised by path, inode, size, mtime and ctime, and an
+because digests are memoised by path, device, inode, size, mtime and ctime, and an
 absent path one `lstat`. Nothing is trusted on mtime alone. A manifest keeps up
 to eight states, newest first. A state recorded again with the same files,
 digests and absent paths replaces its older copy; states that differ in those

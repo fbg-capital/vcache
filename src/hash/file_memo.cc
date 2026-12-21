@@ -2,18 +2,20 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "hash/file_memo.h"
 
-#include <sys/stat.h>
-#if defined(__linux__)
 #include <fcntl.h>
+#include <sys/resource.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#if defined(__linux__)
 #include <sys/mman.h>
 #include <sys/vfs.h>
-#include <unistd.h>
 #endif
 
 #include <algorithm>
 #include <cerrno>
 #include <cstring>
 #include <ctime>
+#include <map>
 #include <memory>
 #include <string_view>
 
@@ -36,11 +38,59 @@ int64_t ToNs(const struct timespec& ts) {
 
 using file_memo::FileIdentity;
 
-// Every identity field but the path, which only the memo key holds.
-std::optional<FileIdentity> StatIdentity(const std::string& absolute_path) {
+// What a file's identity can rest on, by the filesystem it is on.
+enum class IdentityPolicy {
+  // Device numbers are stable: the device is part of the identity.
+  kDevice,
+  // overlayfs and FUSE (podman's fuse-overlayfs) take an anonymous device
+  // number per mount, so a container's system headers had a new one in every
+  // build; the path, which the key always holds, stands in for it there.
+  kPath,
+  // Read-only images (squashfs, erofs, iso9660, cramfs, romfs) store their
+  // timestamps, and two images built reproducibly can hold different bytes
+  // under the same inode, size and times. Their files are hashed in full.
+  kNever,
+};
+
+// By the statfs(2) f_type of the file's filesystem.
+IdentityPolicy PolicyForMagic(uint32_t filesystem_magic) {
+  switch (filesystem_magic) {
+    case 0x794c7630:  // overlayfs
+    case 0x65735546:  // FUSE
+      return IdentityPolicy::kPath;
+    case 0x73717368:  // squashfs
+    case 0xe0f5e1e2:  // erofs
+    case 0x9660:      // iso9660
+    case 0x28cd3d45:  // cramfs
+    case 0x453dcd28:  // cramfs, other byte order
+    case 0x7275:      // romfs
+      return IdentityPolicy::kNever;
+    default:
+      return IdentityPolicy::kDevice;
+  }
+}
+
+IdentityPolicy PolicyForFilesystem([[maybe_unused]] int fd, [[maybe_unused]] dev_t device) {
+#if defined(__linux__)
+  thread_local std::map<dev_t, IdentityPolicy> known;
+  if (const auto it = known.find(device); it != known.end()) return it->second;
+  struct statfs filesystem {};
+  if (::fstatfs(fd, &filesystem) != 0) return IdentityPolicy::kNever;
+  const IdentityPolicy policy = PolicyForMagic(static_cast<uint32_t>(filesystem.f_type));
+  known.emplace(device, policy);
+  return policy;
+#else
+  return IdentityPolicy::kDevice;
+#endif
+}
+
+// Every identity field but the path, which only the memo key holds, of the
+// file open on `fd`.
+std::optional<FileIdentity> DescriptorIdentity(int fd, IdentityPolicy policy) {
   struct stat st;
-  if (::stat(absolute_path.c_str(), &st) != 0) return std::nullopt;
+  if (::fstat(fd, &st) != 0) return std::nullopt;
   FileIdentity id;
+  id.device = policy == IdentityPolicy::kDevice ? static_cast<uint64_t>(st.st_dev) : 0;
   id.inode = static_cast<uint64_t>(st.st_ino);
   id.size = static_cast<uint64_t>(st.st_size);
 #if defined(__APPLE__)
@@ -51,6 +101,23 @@ std::optional<FileIdentity> StatIdentity(const std::string& absolute_path) {
   id.ctime_ns = ToNs(st.st_ctim);
 #endif
   return id;
+}
+
+// Set once at startup by a read-only process: memos are read, never written.
+bool memo_read_only = false;
+
+void (*memo_test_phase)(const char* phase) = nullptr;
+
+void TestPhase(const char* phase) {
+  if (memo_test_phase != nullptr) memo_test_phase(phase);
+}
+
+// Writing a file past RLIMIT_FSIZE raises SIGXFSZ, whose default action kills
+// the process: a link run under `ulimit -f` must not die creating a memo.
+bool FileSizeLimitAllows(uint64_t bytes) {
+  struct rlimit limit {};
+  if (::getrlimit(RLIMIT_FSIZE, &limit) != 0) return false;
+  return limit.rlim_cur == RLIM_INFINITY || static_cast<uint64_t>(limit.rlim_cur) >= bytes;
 }
 
 struct MemoKey {
@@ -66,12 +133,12 @@ struct MemoKey {
   }
 };
 
-// The digest of what Hasher::UpdateDelimited("file-digest-memo-v2"),
+// The digest of what Hasher::UpdateDelimited("file-digest-memo-v3"),
 // UpdateDelimited(absolute_path) and an UpdateU64 per stat field would feed,
 // built in one buffer: a manifest lookup computes one per header.
 MemoKey MemoKeyFor(std::string_view absolute_path, const FileIdentity& id) {
-  static constexpr std::string_view kTag = "file-digest-memo-v2";
-  static constexpr size_t kFixedBytes = 8 + kTag.size() + 8 + 4 * 8;
+  static constexpr std::string_view kTag = "file-digest-memo-v3";
+  static constexpr size_t kFixedBytes = 8 + kTag.size() + 8 + 5 * 8;
   static constexpr size_t kStackPathBytes = 512;
   char stack_record[kFixedBytes + kStackPathBytes];
   std::string heap_record;
@@ -91,6 +158,7 @@ MemoKey MemoKeyFor(std::string_view absolute_path, const FileIdentity& id) {
   };
   append_delimited(kTag);
   append_delimited(absolute_path);
+  append_u64(id.device);
   append_u64(id.inode);
   append_u64(id.size);
   append_u64(static_cast<uint64_t>(id.mtime_ns));
@@ -113,14 +181,16 @@ class DigestTable {
 #if defined(__linux__)
     using namespace file_memo;
     if (!__atomic_always_lock_free(sizeof(uint32_t), nullptr)) return;
-    if (!util::MakeDirs(memo_dir)) return;
+    writable_ = !memo_read_only;
     const std::string path = memo_dir + "/" + kTableName;
     bool created = false;
-    int fd = ::open(path.c_str(), O_RDWR | O_CLOEXEC | O_NOFOLLOW | O_CREAT | O_EXCL, 0600);
-    if (fd >= 0) {
-      created = true;
-    } else if (errno == EEXIST) {
-      fd = ::open(path.c_str(), O_RDWR | O_CLOEXEC | O_NOFOLLOW);
+    int fd = -1;
+    if (writable_ && FileSizeLimitAllows(kTableBytes) && util::MakeDirs(memo_dir)) {
+      fd = ::open(path.c_str(), O_RDWR | O_CLOEXEC | O_NOFOLLOW | O_CREAT | O_EXCL, 0600);
+      if (fd >= 0) created = true;
+    }
+    if (fd < 0) {
+      fd = ::open(path.c_str(), (writable_ ? O_RDWR : O_RDONLY) | O_CLOEXEC | O_NOFOLLOW);
     }
     if (fd < 0) return;
     struct stat stat_buffer {};
@@ -142,7 +212,8 @@ class DigestTable {
         stat_buffer.st_size == kTableBytes &&
         ::pread(fd, &header, sizeof(header), 0) == sizeof(header) &&
         std::memcmp(&header, &kHeader, sizeof(header)) == 0) {
-      void* mapping = ::mmap(nullptr, kTableBytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+      void* mapping = ::mmap(nullptr, kTableBytes, writable_ ? PROT_READ | PROT_WRITE : PROT_READ,
+                             MAP_SHARED, fd, 0);
       if (mapping != MAP_FAILED) mapping_ = static_cast<char*>(mapping);
     }
     ::close(fd);
@@ -184,7 +255,7 @@ class DigestTable {
   bool Store(const FileIdentity& identity, const MemoKey& key, const std::string& digest) {
 #if defined(__linux__)
     using namespace file_memo;
-    if (!Available()) return false;
+    if (!Available() || !writable_) return false;
     for (size_t probe = 0; probe < kProbeCount; ++probe) {
       TableSlot& slot = Slot(key, probe);
       uint32_t expected = kEmpty;
@@ -256,20 +327,24 @@ class DigestTable {
   }
 
   char* mapping_ = nullptr;
+  bool writable_ = false;
 };
 
 DigestTable& TableFor(const std::string& memo_dir) {
   // One mapping per thread bounds address space even when a process visits many stores.
   thread_local std::string current_dir;
+  thread_local bool current_read_only = false;
   thread_local std::unique_ptr<DigestTable> table;
-  if (table && !memo_dir.empty() && memo_dir.front() == '/' && memo_dir == current_dir) {
+  if (table && current_read_only == memo_read_only && !memo_dir.empty() &&
+      memo_dir.front() == '/' && memo_dir == current_dir) {
     return *table;
   }
   const std::string directory = !memo_dir.empty() && memo_dir.front() == '/'
       ? memo_dir : util::CurrentDir() + "/" + memo_dir;
-  if (!table || current_dir != directory) {
+  if (!table || current_dir != directory || current_read_only != memo_read_only) {
     table = std::make_unique<DigestTable>(directory);
     current_dir = directory;
+    current_read_only = memo_read_only;
   }
   return *table;
 }
@@ -286,22 +361,46 @@ std::optional<std::string> HashFileMemoized(const std::string& path,
 std::optional<std::string> HashFileMemoizedAt(const std::string& path,
                                               const std::string& memo_dir,
                                               int64_t now_unix_ns) {
-  // The identity names the file by path instead of device, so a relative path
-  // is keyed by the absolute path it resolves to: from another directory the
-  // same spelling is another file.
+  // The file is opened once, by the path as given, and the identity, the hash
+  // and the permission to read all come from that one descriptor. Statting the
+  // path and hashing it apart could pair one file's identity with another's
+  // bytes if a symlink on the path moved between them, and a memo answered
+  // without an open would hide a read the caller's tool is now refused.
+  const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOCTTY);
+  if (fd < 0) return std::nullopt;
+  struct DescriptorGuard {
+    int fd;
+    ~DescriptorGuard() {
+      const int saved_errno = errno;
+      ::close(fd);
+      errno = saved_errno;
+    }
+  } guard{fd};
+  const auto hash_descriptor = [fd]() -> std::optional<std::string> {
+    Hasher hasher;
+    if (!hasher.UpdateDescriptor(fd)) return std::nullopt;
+    return hasher.Hex();
+  };
+
+  // The memo is keyed by path, and a relative path by the absolute path it
+  // resolves to: from another directory the same spelling is another file.
   std::string joined_path;
   if (path.empty() || path.front() != '/') {
     const std::string cwd = util::CurrentDir();
-    if (path.empty() || cwd.empty()) return HashFile(path);
+    if (cwd.empty()) return hash_descriptor();
     joined_path = cwd + "/" + path;
   }
   const std::string& absolute_path = joined_path.empty() ? path : joined_path;
-  std::optional<FileIdentity> before = StatIdentity(absolute_path);
-  if (!before) return HashFile(absolute_path);
+  struct stat opened {};
+  if (::fstat(fd, &opened) != 0) return hash_descriptor();
+  const IdentityPolicy policy = PolicyForFilesystem(fd, opened.st_dev);
+  if (policy == IdentityPolicy::kNever) return hash_descriptor();
+  std::optional<FileIdentity> before = DescriptorIdentity(fd, policy);
+  if (!before) return hash_descriptor();
 
   const bool settled = now_unix_ns - before->mtime_ns >= kUnsettledWindowNs &&
                        now_unix_ns - before->ctime_ns >= kUnsettledWindowNs;
-  if (!settled) return HashFile(absolute_path);
+  if (!settled) return hash_descriptor();
 
   const MemoKey key = MemoKeyFor(absolute_path, *before);
   before->path_check = key.PathCheck();
@@ -317,20 +416,38 @@ std::optional<std::string> HashFileMemoizedAt(const std::string& path,
     }
   }
 
-  auto digest = HashFile(absolute_path);
+  TestPhase("identified");
+  auto digest = hash_descriptor();
   if (!digest) return std::nullopt;
+  TestPhase("hashed");
 
-  // A path renamed onto, or a file rewritten, while it was being hashed would
-  // otherwise store the new contents' digest under the old identity.
-  std::optional<FileIdentity> after = StatIdentity(absolute_path);
+  // A file rewritten while it was being hashed would otherwise store the new
+  // contents' digest under the old identity.
+  std::optional<FileIdentity> after = DescriptorIdentity(fd, policy);
   if (after) after->path_check = before->path_check;
-  if (after == before && !table.Store(*before, key, *digest)) {
+  if (after == before && !memo_read_only && !table.Store(*before, key, *digest) &&
+      FileSizeLimitAllows(kDigestHexLen)) {
     // Not durable: losing a memo costs one re-hash, while an fsync per header
     // would land on the first lookup after every checkout.
     util::WriteFileAtomic(memo_path, *digest, /*durable=*/false);
   }
   return digest;
 }
+
+void SetFileDigestMemoReadOnly(bool read_only) { memo_read_only = read_only; }
+
+namespace testing {
+void SetFileDigestMemoPhaseHook(void (*hook)(const char* phase)) { memo_test_phase = hook; }
+
+std::string FileDigestMemoIdentityFor(uint32_t filesystem_magic) {
+  switch (PolicyForMagic(filesystem_magic)) {
+    case IdentityPolicy::kDevice: return "device";
+    case IdentityPolicy::kPath: return "path";
+    case IdentityPolicy::kNever: return "none";
+  }
+  return "";
+}
+}  // namespace testing
 
 size_t PruneFileDigestMemos(const std::string& cache_dir, int64_t max_age_seconds) {
   const std::string dir = FileDigestMemoDir(cache_dir);
