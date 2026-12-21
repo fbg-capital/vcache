@@ -188,7 +188,7 @@ make kernel-test                       # Linux kernel recipe, by hand only
 make clean / make distclean            # distclean also drops the fetched third-party trees
 ```
 
-Baseline on `fbg` after checking link inputs held still: **1892 unit / 1704 integration checks, 0 failed**.
+Baseline on `fbg` after keying links by order, directory and environment: **1909 unit / 1730 integration checks, 0 failed**.
 Any PR must keep both at zero failures.
 
 - Unit tests: one `Section("...")` per area, `Check(cond, "what")` / `CheckEq(actual,

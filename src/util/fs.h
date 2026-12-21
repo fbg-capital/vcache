@@ -17,6 +17,11 @@ namespace vcache::util {
 bool FileExists(const std::string& path);
 bool IsDirectory(const std::string& path);
 
+// True when `path` is a regular file this process may execute: what exec needs
+// beyond the bytes, so a tool that lost its execute permission is not taken
+// for one that runs.
+bool IsExecutableFile(const std::string& path);
+
 // Creates `path` and all missing parents. Returns true if it exists afterwards.
 bool MakeDirs(const std::string& path);
 
@@ -39,6 +44,7 @@ bool AddExecuteBitsUnderUmask(const std::string& path);
 // follow read bits: under umask 0011 a linker makes 0766. False unless the
 // file then has exactly that mode.
 bool SetCreatedFileMode(const std::string& path, bool executable);
+mode_t CreatedFileMode(bool executable);
 
 std::optional<std::string> ReadFile(const std::string& path);
 
@@ -139,7 +145,8 @@ struct FileEntry {
 std::vector<FileEntry> ListFilesRecursive(const std::string& root);
 
 // Resolves `name` against $PATH, skipping entries that resolve back to
-// `exclude_realpath` (used to avoid a vcache symlink invoking itself).
+// `exclude_realpath` (used to avoid a vcache symlink invoking itself). A name
+// with a slash is taken as it is, if it is an executable file.
 std::optional<std::string> FindInPath(const std::string& name,
                                       const std::string& exclude_realpath);
 

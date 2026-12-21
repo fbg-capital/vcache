@@ -79,6 +79,20 @@ directory; that file is then classified by the underlying filesystem, whose
 stable device stays in its identity, which is the conservative outcome: it can
 cost a re-hash in each container, never a wrong digest.
 
+The opposite encounter order is an accepted gap. When a client first meets an
+overlay file that reports its lower filesystem's device D, `fstatfs` on that
+descriptor says overlay, and D is remembered as one whose device is dropped
+from the identity. A file the same client then opens directly on the lower
+filesystem inherits that answer, though its own type would keep the device, or
+forbid a memo (an image filesystem). Two files at one path, on mounts that
+alias one device within one client process, with equal inode, size, mtime and
+ctime, could then share a digest. It needs one short-lived client to reach the
+same path through an overlay and through its lower filesystem. The residual
+risk above is the other accepted case: two correctly classified overlay or
+FUSE mounts of different fixed-metadata images. Closing either means
+classifying each opened file's mount directly, or remembering by a mount
+identity the kernel does not reuse, instead of by device number.
+
 Up to `table-v2` the device was dropped everywhere, which also let two read-only
 images with equal metadata answer for each other. `file-digest-memo-v3` and
 `table-v3` replace both; older memos and tables are not read.

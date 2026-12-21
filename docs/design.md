@@ -200,7 +200,8 @@ Of the trace, these are dropped:
   installed, not with the compiler, so the prefix itself is never dropped;
 - what was only written (a `W` record alone: the tracer writes `W` for an
   open that may write or create the file, and `R` as well when it may read it)
-  and directories;
+  and directories (`D`: the tracer records a directory a call found as one,
+  never as a read);
 - absent paths directly in a `PATH` directory that are named as one of the
   compiler's executables (`as`, `cc1`, the driver's own name and so on): gcc's
   driver looks for itself and its tools along `PATH`, and which ones run is the
@@ -211,9 +212,15 @@ them, is among its reads. A compiler process that did not load the tracer (a
 static or setuid binary, another ELF class, a `-B` wrapper that drops
 `LD_PRELOAD`) records nothing, so a trace without its reads says nothing about
 what it probed. A traced file that is gone when the state is recorded declines
-it, unless the trace wrote it as well as read it, as cc1 writes the assembly
-file `as` reads; one changed at or after the compile started declines it as a
-depfile's does. A traced file is not scanned for time macros or `.incbin`: the
+it, unless the trace created it (`C`: an exclusive create, a create of a path
+that was not there, the mkstemp family), as cc1 creates the assembly file `as`
+reads; a file only opened to write may have been read. A traced read that is a
+directory, or anything but a regular file, when the state is recorded declines
+it, as does one changed at or after the compile started, as a depfile's does.
+So does a trace with a `U` record (below), and a read that is ignored state or
+an output only once `..` is resolved (`/sys/../sdk/x.h` names `/sdk/x.h`).
+A probe of `x/` or `x/.` keeps that spelling, which a regular file at x does
+not satisfy. A traced file is not scanned for time macros or `.incbin`: the
 preprocessor did not read it. Each absent path is stored as the highest of its
 ancestors that does not exist either: nothing can appear below a missing
 directory without it appearing too, and gcc probes every header in every `-I`
@@ -874,7 +881,10 @@ for counters, read-only/recache behavior and the cost of this opt-in mode.
   interposes the open (including glibc's `openat2`), stat (`stat`, `stat64`, `statx`,
   the `*at` forms and the pre-2.33 `__xstat` family), `access`, `euidaccess`,
   `eaccess`, `readlink`, `readlinkat`, `opendir` and
-  `fdopendir` entry points. A raw `syscall()`, a static binary, a process that
+  `fdopendir` entry points, the mkstemp family, which creates its file
+  inside libc, and `rename`, `renameat` and `renameat2`, which read the
+  source and write, or create, the destination (mold moves an existing output
+  aside under a temporary name and back). A raw `syscall()`, a static binary, a process that
   drops `LD_PRELOAD`, and glibc's own internal opens (locale, gconv, nss data,
   which never cross the PLT) leave no record. A stat of an open descriptor
   (`statx(fd, "", AT_EMPTY_PATH)`, as Rust's `File::metadata` makes) records
@@ -906,17 +916,34 @@ for counters, read-only/recache behavior and the cost of this opt-in mode.
   Unsupported setup selects legacy append transport for the invocation. The
   reader accepts old text and refuses malformed or unfinished mapped files.
   See [the layout and compatibility contract](mapped-trace.md).
-- **A probe that fails for a reason other than `ENOENT` records nothing.** The
-  tracer records a successful open or probe as an input (`R`) and an `ENOENT`
-  failure as an absence (`M`); `EACCES`, `ENOTDIR`, `ELOOP` and every other
-  failure leave no record. A compile, a link or a test traced by sunbird's
-  audit whose behaviour depends on such a refusal is keyed as if the probe had
-  not happened, and a later change to that path's permissions or file type
-  does not invalidate the entry. This is a documented limit, not a new record
-  kind: a reader refuses a trace holding a kind it does not know
-  (`ReadTraceRecords`), so a new kind would make every older vcache and audit
-  refuse every trace the new tracer writes, for a case that compiles and links
-  rarely meet.
+- **What vcache traces records every outcome; other readers get the old
+  records.** A process started with `VCACHE_TRACE_RECORDS=2`, as vcache starts
+  each compile and link it traces, records an `ENOENT` or `ENOTDIR` failure as
+  an absence (`M`, spelled `x/` when the call takes only a directory), a
+  directory a call found as `D`, a file the call created as `C`, and any other
+  failure (`EACCES`, `ELOOP`, `ENXIO`), or an `openat2` with a `RESOLVE_` flag,
+  as `U`. A `U` that is not ignored state (`/dev/tty` with no terminal) keeps
+  the link or the C/C++ state from being stored: the outcome cannot be checked
+  on a hit, and a fallback the tool took after a refusal could be served once
+  the preferred path works. Taking the simpler of the two sound answers, a
+  refusal is declined rather than recorded and reproduced. Without the
+  variable the tracer writes only `R`, `M` for `ENOENT`, `P`, `L`, `W` and a
+  listed directory's `D`, as before: a reader refuses a trace holding a kind
+  it does not know (`ReadTraceRecords`, and sunbird's test audit), so those
+  readers ask for the new kinds when they understand them. The vocabulary is
+  read from each process's environment at load, as the log name is.
+- **Inputs must not change while a link runs.** A link is stored only if its
+  named inputs hash as they did for the key, and its traced inputs are there
+  and unchanged since the link started, by their mtime and ctime. What that
+  does not see: a file swapped away and back during the link (A, B, A), a
+  symlink retargeted to an older file before the link is recorded, a file
+  replaced by an older one through a rename or a hard link, and a filesystem
+  whose timestamps lag or are rounded below the link's start (NFS, FUSE
+  attribute caching, a clock stepped back). Each can store an entry whose
+  inputs are not the ones the link read. The tree's own process deleting an
+  input it read and creating a file at that path afterwards is the same case:
+  the creation excuses the absence. Closing these would mean identifying what
+  the linker opened rather than what the path names afterwards.
 - **Objective-C/C++** are parsed and treated as cacheable but are untested here,
   since no such toolchain was available.
 - **Precompiled headers** are covered by the integration tests for clang

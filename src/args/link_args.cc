@@ -61,6 +61,14 @@ LinkArgs ParseLink(const std::vector<std::string>& raw_argv) {
   bool saw_input = false;
   bool saw_source = false;
   std::optional<core::Decision> pending_uncacheable;
+  const auto add_key = [&r](const std::string& text) {
+    r.key_args.push_back(text);
+    r.key_tokens.push_back({text, false});
+  };
+  const auto add_input = [&r](const std::string& path) {
+    r.inputs.push_back(path);
+    r.key_tokens.push_back({path, true});
+  };
 
   for (size_t i = 1; i < r.argv.size(); ++i) {
     const std::string& a = r.argv[i];
@@ -91,7 +99,7 @@ LinkArgs ParseLink(const std::vector<std::string>& raw_argv) {
         i + 1 < r.argv.size()) {
       r.extra_outputs.push_back(r.argv[++i]);
       if (a == "--dependency-file") r.dependency_outputs.push_back(r.extra_outputs.back());
-      r.key_args.push_back(a);
+      add_key(a);
       continue;
     }
     if (util::StartsWith(a, "-Map=") || util::StartsWith(a, "--Map=") ||
@@ -102,13 +110,13 @@ LinkArgs ParseLink(const std::vector<std::string>& raw_argv) {
       if (util::StartsWith(a, "--dependency-file=")) {
         r.dependency_outputs.push_back(r.extra_outputs.back());
       }
-      r.key_args.push_back(a);
+      add_key(a);
       continue;
     }
     if (util::StartsWith(a, "-Wl,--dependency-file=")) {
       r.extra_outputs.push_back(a.substr(a.find('=') + 1));
       r.dependency_outputs.push_back(r.extra_outputs.back());
-      r.key_args.push_back(a);
+      add_key(a);
       continue;
     }
     if (util::StartsWith(a, "-Wl,-Map,") ||
@@ -118,7 +126,7 @@ LinkArgs ParseLink(const std::vector<std::string>& raw_argv) {
       if (util::StartsWith(a, "-Wl,--dependency-file,")) {
         r.dependency_outputs.push_back(r.extra_outputs.back());
       }
-      r.key_args.push_back(a);
+      add_key(a);
       continue;
     }
 
@@ -132,8 +140,8 @@ LinkArgs ParseLink(const std::vector<std::string>& raw_argv) {
         continue;
       }
       const std::string forwarded = r.argv[++i];
-      r.key_args.push_back(a);
-      r.key_args.push_back(forwarded);
+      add_key(a);
+      add_key(forwarded);
       if (forwarded == "--build-id=uuid") {
         pending_uncacheable = core::Reason::kBuildIdUuid;
         continue;
@@ -145,12 +153,12 @@ LinkArgs ParseLink(const std::vector<std::string>& raw_argv) {
               core::Decision(core::Reason::kMissingFlagValue, a + " " + forwarded);
           continue;
         }
-        r.key_args.push_back(r.argv[++i]);
+        add_key(r.argv[++i]);
         r.extra_outputs.push_back(r.argv[++i]);
         if (forwarded == "--dependency-file") {
           r.dependency_outputs.push_back(r.extra_outputs.back());
         }
-        r.key_args.push_back(r.extra_outputs.back());
+        add_key(r.extra_outputs.back());
         continue;
       }
       if (util::StartsWith(forwarded, "-Map=") ||
@@ -170,14 +178,14 @@ LinkArgs ParseLink(const std::vector<std::string>& raw_argv) {
     // is_link false would send it down the compile path instead.
     if (a == "-Wl,--build-id=uuid" || a == "--build-id=uuid") {
       pending_uncacheable = core::Reason::kBuildIdUuid;
-      r.key_args.push_back(a);
+      add_key(a);
       continue;
     }
 
     // Scripts and lists are inputs whose contents matter.
     if (a == "-T" && i + 1 < r.argv.size()) {
-      r.inputs.push_back(r.argv[++i]);
-      r.key_args.push_back(a);
+      add_key(a);
+      add_input(r.argv[++i]);
       continue;
     }
     // The value starts immediately after the flag, so take it by the flag's
@@ -189,13 +197,13 @@ LinkArgs ParseLink(const std::vector<std::string>& raw_argv) {
                                   std::string_view("-Wl,-T,"),
                                   std::string_view("-Wl,--retain-symbols-file=")}) {
       if (util::StartsWith(a, flag) && a.size() > flag.size()) {
-        r.inputs.push_back(a.substr(flag.size()));
+        add_input(a.substr(flag.size()));
         break;
       }
     }
 
     if (!a.empty() && a[0] == '-') {
-      r.key_args.push_back(a);
+      add_key(a);
       continue;
     }
 
@@ -205,13 +213,13 @@ LinkArgs ParseLink(const std::vector<std::string>& raw_argv) {
       continue;
     }
     if (LooksLikeLinkInput(a)) {
-      r.inputs.push_back(a);
+      add_input(a);
       saw_input = true;
       continue;
     }
     // Something else positional. Keep it in the key; the tracer will tell us
     // whether it was actually read.
-    r.key_args.push_back(a);
+    add_key(a);
   }
 
   if (!saw_input && r.inputs.empty()) return r;  // not a link we recognise

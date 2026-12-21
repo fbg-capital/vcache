@@ -78,8 +78,12 @@ bool AddExecuteBitsUnderUmask(const std::string& path) {
   return ::chmod(path.c_str(), (st.st_mode & 07777) | add) == 0;
 }
 
+mode_t CreatedFileMode(bool executable) {
+  return static_cast<mode_t>((executable ? 0777 : 0666) & ~ProcessUmask());
+}
+
 bool SetCreatedFileMode(const std::string& path, bool executable) {
-  const mode_t mode = static_cast<mode_t>((executable ? 0777 : 0666) & ~ProcessUmask());
+  const mode_t mode = CreatedFileMode(executable);
   struct stat st;
   return ::chmod(path.c_str(), mode) == 0 && ::stat(path.c_str(), &st) == 0 &&
          (st.st_mode & 07777) == mode;
@@ -105,6 +109,12 @@ auto Guarded(Fn fn, decltype(fn()) fallback) -> decltype(fn()) {
 bool FileExists(const std::string& path) {
   struct stat st;
   return ::stat(path.c_str(), &st) == 0;
+}
+
+bool IsExecutableFile(const std::string& path) {
+  struct stat st;
+  return ::stat(path.c_str(), &st) == 0 && S_ISREG(st.st_mode) &&
+         ::access(path.c_str(), X_OK) == 0;
 }
 
 bool IsDirectory(const std::string& path) {
@@ -622,7 +632,7 @@ std::optional<std::string> FindInPath(const std::string& name,
                                       const std::string& exclude_realpath) {
   if (name.find('/') != std::string::npos) {
     // Already a path; nothing to resolve.
-    return FileExists(name) ? std::optional<std::string>(name) : std::nullopt;
+    return IsExecutableFile(name) ? std::optional<std::string>(name) : std::nullopt;
   }
   const char* path_env = std::getenv("PATH");
   if (path_env == nullptr) return std::nullopt;

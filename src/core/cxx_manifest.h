@@ -210,8 +210,13 @@ struct CxxTraceInputs {
   // Every path any traced process read, noise included: the evidence that the
   // process which preprocessed was traced at all.
   std::vector<std::string> all_reads;
-  // Every path opened for writing only.
-  std::vector<std::string> written;
+  // Every path a traced process created. A file read and gone afterwards was
+  // the compiler's own intermediate only if it is here.
+  std::vector<std::string> created;
+  // Why the trace cannot be trusted to name what was read, or empty: an access
+  // the tracer could not record, or a path that is noise or an output only
+  // once ".." is resolved, which through a symlink may name another file.
+  std::string untraceable;
 };
 
 // The files a traced compile read and the paths it found absent, with the
@@ -249,11 +254,11 @@ std::optional<std::string> FindUnprobedIncludeDir(const std::vector<std::string>
 // Adds to `recorded` every file of `trace` it does not list yet, by digest,
 // and every absent path, as the highest of its ancestors that does not exist
 // either, stopping at `cwd` and at every root. Declines, emptying `recorded`,
-// when such a file is gone (unless the trace wrote it too: the compiler's own
-// intermediate), is neither a file nor a directory, or changed at or after
-// `started_ns`. A directory is skipped: what it held is in the trace. Unlike a
-// depfile's headers these files were not preprocessed, so a time macro in one
-// changes nothing.
+// when the trace is untraceable, or such a file is gone (unless the trace
+// created it: the compiler's own intermediate), is not a regular file (the
+// tracer records a directory it found as one, never as a read), or changed at
+// or after `started_ns`. Unlike a depfile's headers these files were not
+// preprocessed, so a time macro in one changes nothing.
 void AddCxxTraceInputs(const CxxTraceInputs& trace, const RootMap& roots, const std::string& cwd,
                        int64_t started_ns, const std::string& memo_dir,
                        RecordedInputs* recorded);

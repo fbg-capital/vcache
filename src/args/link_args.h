@@ -50,6 +50,15 @@ struct LinkArgs {
   // canonicalises them through the root map before hashing.
   std::vector<std::string> key_args;
 
+  // `key_args` and `inputs` merged in command-line order, each input marked.
+  // Order is semantic: GNU ld and mold search an archive only for the symbols
+  // undefined when they reach it, so `main.o -lx` and `-lx main.o` differ.
+  struct KeyToken {
+    std::string text;
+    bool input = false;
+  };
+  std::vector<KeyToken> key_tokens;
+
   bool is_link = false;
 
   // Set means "run the real linker and do not cache", with the reason.

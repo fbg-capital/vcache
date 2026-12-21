@@ -26,10 +26,16 @@ struct LinkTrace {
   // Executables that ran, whose content is part of the toolchain identity.
   std::vector<std::string> tools;
 
-  // Paths a process of the link opened to write or create. One of `inputs`
-  // that is gone after the link is the toolchain's own intermediate only if it
-  // is here. Sorted and deduplicated.
-  std::vector<std::string> written;
+  // Paths a process of the link created. One of `inputs` that is gone after
+  // the link is the toolchain's own intermediate only if it is here: a file
+  // opened to write may be one the link only read. Sorted and deduplicated.
+  std::vector<std::string> created;
+
+  // Why the trace cannot describe what the link read, or empty: an access the
+  // tracer could not record as a path or an outcome (a U record), or a record
+  // that names an output or ignored state only once ".." is resolved, which
+  // through a symlink may be another file.
+  std::string untraceable;
 };
 
 // The records of a tracer log by kind, each path absolute: the tracer joins a
@@ -39,8 +45,30 @@ struct TraceRecords {
   std::vector<std::string> absent;  // M
   std::vector<std::string> tools;   // P
   std::vector<std::string> loaded;   // L: shared objects the processes loaded
-  std::vector<std::string> written;  // W: opened for writing only
+  std::vector<std::string> written;  // W: opened for writing
+  std::vector<std::string> created;  // C: created by the call that opened it
+  std::vector<std::string> dirs;     // D: found to be a directory, or listed
+  std::vector<std::string> unsupported;  // U: an outcome no record can state
 };
+
+// `raw` without "." components and doubled separators, which never change what
+// a path names, and with its ".." kept. A trailing "/" or "/." stays: it asks
+// for a directory, so "x/" is absent while x is a regular file.
+std::string ProbeSpelling(const std::string& raw);
+
+// True when `path` has a ".." component.
+bool HasParentComponent(const std::string& path);
+
+// Why the U records of a trace leave its inputs unknown, or empty. One that
+// names process or kernel state (IsIgnoredPath) says nothing about the inputs:
+// a shell opening /dev/tty with no terminal.
+std::string UntraceableAccess(const std::vector<std::string>& unsupported);
+
+// The variable, and its value, that ask the tracer for every record kind of
+// TraceRecords; without it a process records R, M (ENOENT), P, L, W and listed
+// D only, for readers that refuse a kind they do not know.
+inline constexpr const char* kTraceRecordsEnv = "VCACHE_TRACE_RECORDS";
+inline constexpr const char* kTraceRecordsVersion = "2";
 
 // Initializes mapped transport before launching any writer. False selects
 // legacy text for the whole invocation; the caller must override the format

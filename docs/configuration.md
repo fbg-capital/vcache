@@ -282,6 +282,9 @@ Declined, each because caching it would give a wrong or incomplete answer:
 | the tracer is missing or was not loaded | no absent set, so a hit cannot be shown to be sound |
 | the disk cache is disabled | large outputs are local content-addressed sidecars; the remote tier does not carry them |
 | an inherited `LD_PRELOAD` is active | a preloaded library can change the link before the tracer can observe it |
+| a named input is missing (`link input missing`) | the link fails on it |
+| the driver cannot be executed (`tool not executable`) | its bytes are unchanged, but the link fails |
+| the trace saw an access it cannot record (`untraceable access`) | a hit could not check its outcome |
 
 The last one matters most. A statically linked linker, or a loader that ignores
 `LD_PRELOAD`, produces no process records; rather than cache on the assumption
@@ -323,20 +326,50 @@ a file written in the last two seconds is hashed in full. The output is always
 hashed in full. Every input is opened for reading even when its memo answers,
 and only a regular file is hashed: a FIFO is opened without blocking and never
 read, and a device is not read. A named input that is there but cannot be read,
-or is not a regular file, declines the link (`unreadable source`) instead of
-joining the key as missing.
+or is not a regular file, declines the link (`unreadable source`), and one
+that is not there declines it too (`link input missing`): the link fails on it.
+
+The key holds the command line in order, each named input's digest where it
+was named: GNU ld and mold search an archive only for the symbols undefined
+when they reach it, so `main.o -lx` and `-lx main.o` differ. It holds the
+working directory, through the roots, as the C/C++ manifest key does: `-L.` in
+another directory of one root finds another library. And it holds the
+environment that chooses the linker, the shared objects it loads, or what it
+writes: `PATH`, `LD_LIBRARY_PATH`, `LIBRARY_PATH`, `COMPILER_PATH`,
+`GCC_EXEC_PREFIX`, `LD_RUN_PATH`, `LDEMULATION`, `GNUTARGET`,
+`COLLECT_NO_DEMANGLE`, `SOURCE_DATE_EPOCH`, and the driver variables the C/C++
+manifest keys (`SDKROOT`, `DEVELOPER_DIR`, `TOOLCHAINS`, `CCC_OVERRIDE_OPTIONS`,
+`*_DEPLOYMENT_TARGET`). A driver that cannot be executed declines the link
+(`tool not executable`), and an entry whose traced tools cannot all be
+executed does not hit.
 
 The linker opens each input some time after vcache hashed it, so a link is
 stored only if, once it has run, every named input still hashes as it did for
-the key (one that was missing is still missing), and every traced input is
-there, unchanged since the link started (`link input changed`). A traced file
-that is gone may be left out only if a process of the link opened it to write
-or create it: an intermediate such as collect2's constructor table or the LTO
-resolution file. A traced directory is a probe, not an input, unless it was
-created during the link. A traced path keeps its `..` components, so
-`dir/alias/../libfoo.a` is checked where the link read it. A hit gives each
-output the mode the linker gives a new file: 0777 masked by the umask for an
-executable, 0666 for the rest.
+the key, and every traced input is there, unchanged since the link started
+(`link input changed`). A traced file that is gone may be left out only if a
+process of the link created it -- an exclusive create, a create of a path that
+was not there, the mkstemp family, `fopen` with `x`, a rename onto a name
+that was not there -- as it creates collect2's constructor table, the LTO
+resolution file or mold's temporary name for an existing output; a file only opened to
+write may have been read. The tracer records a directory a call found as a
+directory, never as a read, so a traced read that is a directory afterwards
+declines the link. A traced path keeps its `..` components, so
+`dir/alias/../libfoo.a` is checked where the link read it. An output is left
+out of the inputs by the spelling the link wrote it under; a read that is an
+output, or ignored state such as `/sys`, only once `..` is resolved declines
+the link (`untraceable access`), as does a probe that failed for another
+reason than absence (`EACCES`, `ELOOP`; `ENOENT` and `ENOTDIR` are absences,
+checked again on a hit) and an `openat2` with a `RESOLVE_` flag. A probe of
+`x/` or `x/.` keeps that spelling, which a regular file at x does not satisfy.
+Inputs must not change while a link runs: [design.md](design.md#known-limitations)
+lists what these checks do not see.
+
+A hit gives each output the mode the linker gives a new file: 0777 masked by
+the umask for an executable, which is an output the linker gave any execute
+bit (under umask 0100 GNU ld makes one 0677), and 0666 masked for the rest. A
+hit with several outputs keeps each of the caller's files under a private name
+beside it until every output is in place, and puts them back should one
+rename fail, so a link that then fails too leaves them as they were.
 
 Every relink of a changed program stores a new output, and by default the old
 ones stay until the size budget evicts them: a project whose full relink is

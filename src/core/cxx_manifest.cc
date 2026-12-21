@@ -536,11 +536,33 @@ bool IsCxxTraceNoise(const std::string& path, const CxxTraceFilter& filter) {
 
 CxxTraceInputs SelectCxxTraceInputs(const TraceRecords& records, const CxxTraceFilter& filter) {
   const CxxTraceFilter normal_filter = NormalFilter(filter);
-  const auto select = [&](const std::vector<std::string>& from) {
+  CxxTraceInputs selected;
+  selected.untraceable = UntraceableAccess(records.unsupported);
+  // Noise and outputs are told by spelling. Only ".." reduction makes some
+  // paths noise or an output, and through a symlink such a path names another
+  // file: the kernel resolves "/sys/../sdk/x.h" to /sdk/x.h.
+  const auto ambiguous = [&](const std::string& path, const std::string& normal) {
+    const std::string spelled = WithoutDotSegments(path);
+    if (!HasParentComponent(spelled)) return false;
+    if (IsIgnoredPath(spelled) || IsIgnoredPath(normal)) return true;
+    return std::any_of(filter.outputs.begin(), filter.outputs.end(), [&](const auto& output) {
+      return LexicalNormal(output) == normal && WithoutDotSegments(output) != spelled;
+    });
+  };
+  const auto select = [&](const std::vector<std::string>& from, bool probe) {
     std::vector<std::string> kept;
     for (const std::string& path : from) {
-      if (!IsNoiseUnderNormalFilter(path, LexicalNormal(path), normal_filter)) {
-        kept.push_back(WithoutDotSegments(path));
+      const std::string normal = LexicalNormal(path);
+      if (ambiguous(path, normal)) {
+        if (selected.untraceable.empty()) {
+          selected.untraceable = path + " is noise or an output only through \"..\"";
+        }
+        continue;
+      }
+      // A probe of "x/." asks whether x is a directory; it is no self-reference.
+      if (!IsNoiseUnderNormalFilter(probe ? WithoutDotSegments(path) : path, normal,
+                                    normal_filter)) {
+        kept.push_back(probe ? ProbeSpelling(path) : WithoutDotSegments(path));
       }
     }
     return Sorted(std::move(kept));
@@ -551,15 +573,18 @@ CxxTraceInputs SelectCxxTraceInputs(const TraceRecords& records, const CxxTraceF
     for (const std::string& path : from) out.push_back(WithoutDotSegments(path));
     return Sorted(std::move(out));
   };
-  CxxTraceInputs selected;
-  selected.reads = select(records.reads);
+  selected.reads = select(records.reads, false);
   selected.all_reads = spelled(records.reads);
-  selected.written = spelled(records.written);
+  selected.created = spelled(records.created);
+  const std::vector<std::string> dirs = spelled(records.dirs);
   // Probed and then found is a read: gcc probes the name of its own
   // intermediate before creating it, and a header can be created mid-compile.
   // Compared as spelled: through a symlinked directory, a/../b and b differ.
-  for (std::string& path : select(records.absent)) {
-    if (std::binary_search(selected.reads.begin(), selected.reads.end(), path)) continue;
+  for (std::string& path : select(records.absent, true)) {
+    if (std::binary_search(selected.reads.begin(), selected.reads.end(), path) ||
+        std::binary_search(dirs.begin(), dirs.end(), path)) {
+      continue;
+    }
     const std::string normal = LexicalNormal(path);
     if (Contains(normal_filter.search_path_dirs, util::DirName(normal)) &&
         Contains(normal_filter.search_path_names, util::BaseName(normal))) {
@@ -640,14 +665,14 @@ void AddCxxTraceInputs(const CxxTraceInputs& trace, const RootMap& roots, const 
     recorded->absent.clear();
     recorded->declined = std::move(why);
   };
+  if (!trace.untraceable.empty()) return decline(trace.untraceable);
   for (const std::string& path : trace.reads) {
     if (!listed.insert(path).second) continue;
     struct stat st;
     if (::stat(path.c_str(), &st) != 0) {
-      if (std::binary_search(trace.written.begin(), trace.written.end(), path)) continue;
+      if (std::binary_search(trace.created.begin(), trace.created.end(), path)) continue;
       return decline(path + " was read by the compile and is gone");
     }
-    if (S_ISDIR(st.st_mode)) continue;
     if (!S_ISREG(st.st_mode)) return decline(path + " is not a regular file");
     const std::optional<std::string> digest = hash::HashFileMemoized(path, memo_dir);
     const std::optional<int64_t> changed = LastChangeNs(path);

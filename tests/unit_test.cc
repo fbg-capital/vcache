@@ -284,6 +284,33 @@ void TestLinkTraceClassification() {
   Check(second.absent.empty(), "a path later found is not left in the absent set");
   Check(second.inputs.size() == 1, "and is recorded as an input");
 
+  // An output is left out by the spelling the link wrote it under; a record
+  // that is an output only once ".." is resolved may be another file, as is
+  // one that is ignored state only by its spelling. Either makes the trace
+  // untraceable, as does a U record. A probe keeps a trailing / or /., and a
+  // path found to be a directory is not absent. C records are kept apart.
+  util::WriteFileAtomic(log,
+                        "P\t/usr/bin/ld\nR\t/home/u/proj/./app\nM\t/home/u/proj/lib/\n"
+                        "M\t/home/u/proj/gen/.\nM\t/home/u/proj/made\nD\t/home/u/proj/made\n"
+                        "C\t/tmp/cc1.o\nR\t/tmp/cc1.o\nW\t/tmp/cc1.o\n");
+  core::LinkTrace spelled;
+  Check(core::ParseTraceLog(log, {"app"}, "/home/u/proj", &spelled), "a spelled trace parses");
+  Check(spelled.untraceable.empty(), "an output by its own spelling is left out");
+  CheckEq(util::Join(spelled.absent, " "), "/home/u/proj/gen/. /home/u/proj/lib/",
+          "a probe keeps what asks for a directory; one later found a directory is not absent");
+  CheckEq(util::Join(spelled.created, " "), "/tmp/cc1.o", "a created file is kept apart");
+  CheckEq(util::Join(spelled.inputs, " "), "/tmp/cc1.o", "and is still an input");
+  for (const std::string& record : {std::string("R\t/home/u/proj/alias/../app\n"),
+                                    std::string("R\t/sys/../sdk/libx.a\n"),
+                                    std::string("M\t/home/u/../../proc/x\n"),
+                                    std::string("U\t/home/u/proj/libx.a\n")}) {
+    util::WriteFileAtomic(log, "P\t/usr/bin/ld\n" + record);
+    core::LinkTrace refused;
+    Check(core::ParseTraceLog(log, {"app"}, "/home/u/proj", &refused) &&
+              !refused.untraceable.empty(),
+          "the trace is untraceable for " + record.substr(0, record.size() - 1));
+  }
+
   // Loaded objects and files written only are their own kinds in the log, and
   // the link cache keeps both as inputs, as it did before they were told apart.
   util::WriteFileAtomic(log,
@@ -7623,6 +7650,7 @@ void TestCxxManifestTrace() {
   records.tools = {"/usr/bin/g++"};
   records.loaded = {"/opt/lib/libmpc.so.3"};
   records.written = {"/home/u/proj/./log.txt"};
+  records.created = {"/home/u/proj/./made.txt"};
   records.reads = {"/home/u/proj/./inc/a.h", "/home/u/proj/inc/a.h", "/usr/libexec/gcc/x/cc1",
                    "/home/u/proj/tmp.s", "/home/u/proj/second/h.h", "/home/u/proj/inc/x.h"};
   records.absent = {"/home/u/proj/first/h.h", "/home/u/proj/./first//h.h.gch",
@@ -7639,8 +7667,41 @@ void TestCxxManifestTrace() {
           "/home/u/proj/first/h.h.gch /home/u/proj/tools/cfg.h",
           "absent paths lose the noise, what was later read as spelled, and the driver's "
           "search for its tools along PATH; a header probed in a PATH directory stays");
-  CheckEq(util::Join(selected.written, " "), "/home/u/proj/log.txt",
-          "files written only are kept apart");
+  CheckEq(util::Join(selected.created, " "), "/home/u/proj/made.txt",
+          "files created are kept apart");
+  Check(selected.untraceable.empty(), "and the trace can be trusted");
+
+  // Noise and outputs are told by spelling; a path that is either only once
+  // ".." is resolved may name another file through a symlink.
+  core::CxxTraceFilter with_output = filter;
+  with_output.outputs = {"/home/u/proj/out.dwo"};
+  const auto untraceable = [&](std::vector<std::string> reads, std::vector<std::string> absent) {
+    core::TraceRecords traced;
+    traced.reads = std::move(reads);
+    traced.absent = std::move(absent);
+    return core::SelectCxxTraceInputs(traced, with_output).untraceable;
+  };
+  Check(untraceable({"/home/u/proj/./out.dwo"}, {}).empty(),
+        "an output read by its own spelling is noise");
+  Check(!untraceable({"/home/u/proj/alias/../out.dwo"}, {}).empty(),
+        "one that is the output only through .. makes the trace untraceable");
+  Check(!untraceable({"/sys/../sdk/x.h"}, {}).empty() &&
+            !untraceable({}, {"/home/u/../../proc/x.h"}).empty(),
+        "and so does a path that is ignored state only by its spelling or through ..");
+  core::TraceRecords refused;
+  refused.unsupported = {"/home/u/proj/secret.h"};
+  Check(!core::SelectCxxTraceInputs(refused, filter).untraceable.empty(),
+        "an access the tracer could not record makes it untraceable");
+  refused.unsupported = {"/dev/tty", "/proc/self/fd/9"};
+  Check(core::SelectCxxTraceInputs(refused, filter).untraceable.empty(),
+        "unless it reached process or kernel state: a shell opening /dev/tty with no terminal");
+  core::TraceRecords probed;
+  probed.absent = {"/home/u/proj/gen/", "/home/u/proj/gen2/.", "/home/u/proj/made"};
+  probed.dirs = {"/home/u/proj/made"};
+  CheckEq(util::Join(core::SelectCxxTraceInputs(probed, filter).absent, " "),
+          "/home/u/proj/gen/ /home/u/proj/gen2/.",
+          "a probe keeps the trailing / or /. that asks for a directory, and a path later "
+          "found to be a directory is not absent");
   Check(std::binary_search(selected.all_reads.begin(), selected.all_reads.end(),
                            "/usr/libexec/gcc/x/cc1"),
         "every read is evidence that a process was traced, noise included");
@@ -7704,7 +7765,7 @@ void TestCxxManifestTrace() {
     core::CxxTraceInputs trace;
     trace.reads = std::move(reads);
     trace.absent = std::move(absent);
-    trace.written = std::move(written);
+    trace.created = std::move(written);
     core::AddCxxTraceInputs(trace, with_roots, dir + "/proj", started_ns, memo_dir, &recorded);
     return recorded;
   };
@@ -7714,7 +7775,7 @@ void TestCxxManifestTrace() {
   fs::create_directory_symlink(dir + "/elsewhere/deep", dir + "/proj/link", walk_link_error);
   Check(!walk_link_error, "a symlinked directory for the walk through ..");
   const core::RecordedInputs added =
-      add({dir + "/proj/a.cc", dir + "/proj/inc", dir + "/proj/opt.h", dir + "/proj/stamp.h"},
+      add({dir + "/proj/a.cc", dir + "/proj/opt.h", dir + "/proj/stamp.h"},
           {dir + "/proj/first/bits/c.h", dir + "/proj/first/h.h", dir + "/proj/first/../h2.h",
            dir + "/proj/inc/none.h", dir + "/proj/inc/../gen/x/h.h",
            dir + "/proj/link/../sib/s.h", "/opt/rh"},
@@ -7723,8 +7784,11 @@ void TestCxxManifestTrace() {
   Check(added.files.size() == 3 && added.files[1].first == "/vcache/proj/opt.h" &&
             added.files[1].second == hash::HashString("#pragma once\n") &&
             added.files[2].first == "/vcache/proj/stamp.h",
-        "a file the depfile named is not added twice, a directory not at all, and a time "
-        "macro in one the preprocessor did not read declines nothing");
+        "a file the depfile named is not added twice, and a time macro in one the "
+        "preprocessor did not read declines nothing");
+  Check(!add({dir + "/proj/inc"}, {}, {}, later_ns, roots).declined.empty(),
+        "a read that is a directory now declines the state: the tracer records a directory "
+        "it found as one, never as a read");
   CheckEq(util::Join(added.absent, " "),
           "/opt/rh /vcache/proj/first /vcache/proj/inc/../gen /vcache/proj/inc/none.h "
           "/vcache/proj/link/../sib",
@@ -7746,7 +7810,7 @@ void TestCxxManifestTrace() {
         "in the temporary directory too, unless the trace wrote it");
   Check(add({dir + "/proj/ccAbCdEf.s"}, {}, {dir + "/proj/ccAbCdEf.s"}, later_ns, roots)
             .declined.empty(),
-        "an intermediate the compile wrote and read and then removed declines nothing");
+        "an intermediate the compile created and read and then removed declines nothing");
   Check(!add({dir + "/proj/opt.h"}, {}, {}, 0, roots).declined.empty(),
         "a file changed after the compile started declines the state");
   Check(!add({"/dev/zero"}, {}, {}, later_ns, roots).declined.empty(),

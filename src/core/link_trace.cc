@@ -38,7 +38,9 @@ bool AppendTraceRecord(std::string_view line, TraceRecords* out) {
     case 'P': out->tools.push_back(std::move(path)); break;
     case 'L': out->loaded.push_back(std::move(path)); break;
     case 'W': out->written.push_back(std::move(path)); break;
-    case 'D': break;
+    case 'C': out->created.push_back(std::move(path)); break;
+    case 'D': out->dirs.push_back(std::move(path)); break;
+    case 'U': out->unsupported.push_back(std::move(path)); break;
     default: return false;
   }
   return true;
@@ -320,21 +322,49 @@ std::string WithoutPreloadRefusals(const std::string& stderr_text, const std::st
   return kept;
 }
 
+std::string ProbeSpelling(const std::string& raw) {
+  std::string spelled = WithoutDotSegments(raw);
+  if (spelled == "/") return spelled;
+  if (util::EndsWith(raw, "/.")) return spelled + "/.";
+  if (util::EndsWith(raw, "/")) return spelled + "/";
+  return spelled;
+}
+
+bool HasParentComponent(const std::string& path) {
+  for (size_t at = path.find(".."); at != std::string::npos; at = path.find("..", at + 1)) {
+    if ((at == 0 || path[at - 1] == '/') && (at + 2 == path.size() || path[at + 2] == '/')) {
+      return true;
+    }
+  }
+  return false;
+}
+
+std::string UntraceableAccess(const std::vector<std::string>& unsupported) {
+  for (const std::string& raw : unsupported) {
+    const std::string path = WithoutDotSegments(raw);
+    if (IsIgnoredPath(path) && !HasParentComponent(path)) continue;
+    return path + " was reached in a way the tracer cannot record";
+  }
+  return "";
+}
+
 bool ParseTraceLog(const std::string& log_path,
                    const std::vector<std::string>& outputs,
                    const std::string& cwd, LinkTrace* out) {
   TraceRecords records;
   if (!ReadTraceRecords(log_path, &records)) return false;
 
-  std::vector<std::string> abs_outputs;
-  abs_outputs.reserve(outputs.size());
+  // An output is left out by the spelling the link wrote it under. A record
+  // that names an output only once ".." is resolved may be another file: the
+  // kernel resolves "/p/alias/../map" through alias's target.
+  std::vector<std::string> spelled_outputs, lexical_outputs;
   for (const std::string& o : outputs) {
-    abs_outputs.push_back(util::AbsoluteLexical(
-        o.empty() || o[0] == '/' ? o : cwd + "/" + o));
+    const std::string absolute = o.empty() || o[0] == '/' ? o : cwd + "/" + o;
+    spelled_outputs.push_back(WithoutDotSegments(absolute));
+    lexical_outputs.push_back(util::AbsoluteLexical(absolute));
   }
-  const auto is_output = [&](const std::string& p) {
-    return std::find(abs_outputs.begin(), abs_outputs.end(), p) !=
-           abs_outputs.end();
+  const auto contains = [](const std::vector<std::string>& set, const std::string& p) {
+    return std::find(set.begin(), set.end(), p) != set.end();
   };
 
   // A linker's own implementation is a shared library -- ld.bfd's logic lives
@@ -345,23 +375,39 @@ bool ParseTraceLog(const std::string& log_path,
   // A record keeps its ".." components: "/p/alias/../libX.a" opens the parent
   // of alias's target, and reducing it to "/p/libX.a" would check a path the
   // link never read. Only "." and doubled separators go, which never change
-  // what a path names.
-  std::vector<std::string> reads, absent, tools, written;
-  const auto keep = [&](const std::vector<std::string>& from, std::vector<std::string>* to) {
+  // what a path names; a probe keeps a trailing "/" or "/.".
+  std::vector<std::string> reads, absent, tools, created, dirs;
+  std::string untraceable;
+  const auto keep = [&](const std::vector<std::string>& from, std::vector<std::string>* to,
+                        bool probe) {
     for (const std::string& raw : from) {
-      std::string path = WithoutDotSegments(raw);
-      if (IsIgnoredPath(raw) || IsIgnoredPath(path) || is_output(util::AbsoluteLexical(raw))) {
+      if (!probe && util::EndsWith(raw, "/.")) continue;  // a directory naming itself
+      const std::string path = probe ? ProbeSpelling(raw) : WithoutDotSegments(raw);
+      const std::string plain = WithoutDotSegments(raw);
+      if (HasParentComponent(plain) &&
+          (IsIgnoredPath(plain) || IsIgnoredPath(util::AbsoluteLexical(plain)))) {
+        if (untraceable.empty()) untraceable = plain + " is ignored state only through \"..\"";
         continue;
       }
-      to->push_back(std::move(path));
+      if (IsIgnoredPath(plain)) continue;
+      if (contains(spelled_outputs, plain)) continue;
+      if (contains(lexical_outputs, util::AbsoluteLexical(plain))) {
+        if (untraceable.empty()) untraceable = plain + " names an output only through \"..\"";
+        continue;
+      }
+      to->push_back(path);
     }
   };
-  keep(records.reads, &reads);
-  keep(records.loaded, &reads);
-  keep(records.written, &reads);
-  keep(records.written, &written);
-  keep(records.absent, &absent);
-  keep(records.tools, &tools);
+  keep(records.reads, &reads, false);
+  keep(records.loaded, &reads, false);
+  keep(records.written, &reads, false);
+  keep(records.created, &created, false);
+  keep(records.dirs, &dirs, false);
+  keep(records.absent, &absent, true);
+  keep(records.tools, &tools, false);
+  if (const std::string access = UntraceableAccess(records.unsupported); !access.empty()) {
+    untraceable = access;
+  }
 
   const auto sort_unique = [](std::vector<std::string>* v) {
     std::sort(v->begin(), v->end());
@@ -370,19 +416,24 @@ bool ParseTraceLog(const std::string& log_path,
   sort_unique(&reads);
   sort_unique(&absent);
   sort_unique(&tools);
-  sort_unique(&written);
+  sort_unique(&created);
+  sort_unique(&dirs);
 
-  // A path that was both probed-absent and later read is an input, not an
-  // absence: the search found it on a later attempt, or it was created during
-  // the link. Keeping it in both sets would make the entry unhittable.
+  // A path that was both probed-absent and later found is not an absence: the
+  // search found it on a later attempt, or it was created during the link.
+  // Keeping it in both sets would make the entry unhittable.
+  std::vector<std::string> found;
+  std::set_union(reads.begin(), reads.end(), dirs.begin(), dirs.end(),
+                 std::back_inserter(found));
   std::vector<std::string> only_absent;
-  std::set_difference(absent.begin(), absent.end(), reads.begin(), reads.end(),
+  std::set_difference(absent.begin(), absent.end(), found.begin(), found.end(),
                       std::back_inserter(only_absent));
 
   out->inputs = std::move(reads);
   out->absent = std::move(only_absent);
   out->tools = std::move(tools);
-  out->written = std::move(written);
+  out->created = std::move(created);
+  out->untraceable = std::move(untraceable);
   return true;
 }
 
