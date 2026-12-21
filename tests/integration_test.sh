@@ -5616,6 +5616,44 @@ check "fdopendir records the directory it lists" \
   "$(grep -cxF $'D\t'"$(cd "$WORK/tracer-stat" && pwd -P)/dir/listed" \
      "$WORK/tracer-stat/calls.trace")" "1"
 check "__xstat records what it stats" "$(stat_record calls R dir/xs)" "1"
+
+# A file a process creates or opens to write gets a W record, a read-write
+# open a W and an R: a link's reader then tells the toolchain's intermediates,
+# gone by the time it reads the trace, from inputs that went missing. mkstemp
+# and its family create the file inside libc, which no open hook sees.
+cat > "$WORK/tracer-stat/creates.c" <<'CREATEEOF'
+#define _GNU_SOURCE
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <unistd.h>
+int main(void) {
+  char a[] = "dir/made-XXXXXX", b[] = "dir/suffixed-XXXXXX.o";
+  close(mkstemp(a));
+  close(mkstemps(b, 2));
+  close(open("dir/rw", O_RDWR | O_CREAT, 0600));
+  close(open("dir/ro", O_RDONLY));
+  FILE *w = fopen("dir/w", "w");
+  fclose(w);
+  printf("%s %s\n", a, b);
+  return 0;
+}
+CREATEEOF
+: > "$WORK/tracer-stat/dir/ro"
+if gcc "$WORK/tracer-stat/creates.c" -o "$WORK/tracer-stat/creates" 2>/dev/null; then
+  read -r made suffixed < <(cd "$WORK/tracer-stat" && VCACHE_TRACE_LOG="$WORK/tracer-stat/creates.trace" \
+    LD_PRELOAD="$TOP/bin/vcache-fstrace.so" ./creates)
+  check "mkstemp's file has a W record and an R record" \
+    "$(stat_record creates W "$made")$(stat_record creates R "$made")" "11"
+  check "mkstemps's file too" \
+    "$(stat_record creates W "$suffixed")$(stat_record creates R "$suffixed")" "11"
+  check "a read-write create has a W record and an R record" \
+    "$(stat_record creates W dir/rw)$(stat_record creates R dir/rw)" "11"
+  check "a read-only open has only an R record" \
+    "$(stat_record creates W dir/ro)$(stat_record creates R dir/ro)" "01"
+  check "an fopen for writing has only a W record" \
+    "$(stat_record creates W dir/w)$(stat_record creates R dir/w)" "10"
+fi
 check "a stat of an open descriptor does not mark the trace incomplete" \
   "$([[ -e "$WORK/tracer-stat/calls.trace.incomplete" ]] && echo yes || echo no)" "no"
 check "an absence probed through a directory descriptor is an M record" \

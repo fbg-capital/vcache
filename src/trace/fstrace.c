@@ -707,16 +707,38 @@ static void emit_result(const char *path, int failed, int saved_errno) {
   if (saved_errno == ENOENT) emit('M', path);
 }
 
-/* An open that cannot read says nothing about the file's content as an input.
-   Read-write opens stay R: the process may read what it finds. */
-static void emit_open_result(const char *path, int failed, int saved_errno,
-                             int written_only) {
-  if (!failed && written_only) { emit('W', path); return; }
-  emit_result(path, failed, saved_errno);
+/* What a successful open may do to the file: read it, write or create it.
+   A read is an input; a write says the process made what may be read later,
+   so a reader can tell the toolchain's own intermediates, gone by the time
+   the trace is read, from inputs that went missing. A read-write open is
+   both: mkstemp's O_RDWR | O_CREAT creates what the next process reads. */
+#define VCACHE_ACCESS_READ 1
+#define VCACHE_ACCESS_WRITE 2
+
+static int open_access(int flags) {
+  const int mode = flags & O_ACCMODE;
+  int how = mode == O_WRONLY ? 0 : VCACHE_ACCESS_READ;
+  if (mode != O_RDONLY || (flags & (O_CREAT | O_TRUNC)) != 0) how |= VCACHE_ACCESS_WRITE;
+  return how;
 }
 
-static int fopen_mode_written_only(const char *mode) {
-  return mode != NULL && (mode[0] == 'w' || mode[0] == 'a') && strchr(mode, '+') == NULL;
+static int fopen_access(const char *mode) {
+  if (mode == NULL) return VCACHE_ACCESS_READ;
+  const int plus = strchr(mode, '+') != NULL;
+  int how = 0;
+  if (mode[0] == 'r' || plus) how |= VCACHE_ACCESS_READ;
+  if (mode[0] == 'w' || mode[0] == 'a' || plus) how |= VCACHE_ACCESS_WRITE;
+  return how;
+}
+
+/* An open that cannot read says nothing about the file's content as an input. */
+static void emit_open_result(const char *path, int failed, int saved_errno, int how) {
+  if (failed) {
+    emit_result(path, failed, saved_errno);
+    return;
+  }
+  if (how & VCACHE_ACCESS_WRITE) emit('W', path);
+  if (how & VCACHE_ACCESS_READ) emit('R', path);
 }
 
 /* The directory `dirfd` names, written to `out` with a trailing '/', and its
@@ -772,7 +794,7 @@ static void at_path_begin(struct at_path *at, int dirfd, const char *path) {
 }
 
 static void emit_at_result(struct at_path *at, const char *path, int failed,
-                           int saved_errno, int written_only) {
+                           int saved_errno, int how) {
   path = maybe_null(path);
   /* An empty path names no file: without AT_EMPTY_PATH it is ENOENT by
      definition, with it the descriptor's file was recorded at its open. */
@@ -782,7 +804,7 @@ static void emit_at_result(struct at_path *at, const char *path, int failed,
     mark_incomplete();
     return;
   }
-  emit_open_result(at->buf, failed, saved_errno, written_only);
+  emit_open_result(at->buf, failed, saved_errno, how);
 }
 
 /* A stat of the descriptor itself, as Rust's File::metadata makes with
@@ -895,7 +917,7 @@ int open(const char *path, int flags, ...) {
   if (flags & O_CREAT) { va_list a; va_start(a, flags); m = (mode_t)va_arg(a, int); va_end(a); }
   int r = NEXT(open)(path, flags, m);
   int saved = errno;
-  emit_open_result(path, r < 0, saved, (flags & O_ACCMODE) == O_WRONLY);
+  emit_open_result(path, r < 0, saved, open_access(flags));
   errno = saved;
   return r;
 }
@@ -905,7 +927,7 @@ int open64(const char *path, int flags, ...) {
   if (flags & O_CREAT) { va_list a; va_start(a, flags); m = (mode_t)va_arg(a, int); va_end(a); }
   int r = NEXT(open64)(path, flags, m);
   int saved = errno;
-  emit_open_result(path, r < 0, saved, (flags & O_ACCMODE) == O_WRONLY);
+  emit_open_result(path, r < 0, saved, open_access(flags));
   errno = saved;
   return r;
 }
@@ -917,7 +939,7 @@ int openat(int dirfd, const char *path, int flags, ...) {
   at_path_begin(&at, dirfd, path);
   int r = NEXT(openat)(dirfd, path, flags, m);
   int saved = errno;
-  emit_at_result(&at, path, r < 0, saved, (flags & O_ACCMODE) == O_WRONLY);
+  emit_at_result(&at, path, r < 0, saved, open_access(flags));
   errno = saved;
   return r;
 }
@@ -929,7 +951,7 @@ int openat64(int dirfd, const char *path, int flags, ...) {
   at_path_begin(&at, dirfd, path);
   int r = NEXT(openat64)(dirfd, path, flags, m);
   int saved = errno;
-  emit_at_result(&at, path, r < 0, saved, (flags & O_ACCMODE) == O_WRONLY);
+  emit_at_result(&at, path, r < 0, saved, open_access(flags));
   errno = saved;
   return r;
 }
@@ -943,7 +965,7 @@ int __openat64_2(int dirfd, const char *path, int flags);
 int __open_2(const char *path, int flags) {
   int r = NEXT(__open_2)(path, flags);
   int saved = errno;
-  emit_open_result(path, r < 0, saved, (flags & O_ACCMODE) == O_WRONLY);
+  emit_open_result(path, r < 0, saved, open_access(flags));
   errno = saved;
   return r;
 }
@@ -951,7 +973,7 @@ int __open_2(const char *path, int flags) {
 int __open64_2(const char *path, int flags) {
   int r = NEXT(__open64_2)(path, flags);
   int saved = errno;
-  emit_open_result(path, r < 0, saved, (flags & O_ACCMODE) == O_WRONLY);
+  emit_open_result(path, r < 0, saved, open_access(flags));
   errno = saved;
   return r;
 }
@@ -961,7 +983,7 @@ int __openat_2(int dirfd, const char *path, int flags) {
   at_path_begin(&at, dirfd, path);
   int r = NEXT(__openat_2)(dirfd, path, flags);
   int saved = errno;
-  emit_at_result(&at, path, r < 0, saved, (flags & O_ACCMODE) == O_WRONLY);
+  emit_at_result(&at, path, r < 0, saved, open_access(flags));
   errno = saved;
   return r;
 }
@@ -971,7 +993,7 @@ int __openat64_2(int dirfd, const char *path, int flags) {
   at_path_begin(&at, dirfd, path);
   int r = NEXT(__openat64_2)(dirfd, path, flags);
   int saved = errno;
-  emit_at_result(&at, path, r < 0, saved, (flags & O_ACCMODE) == O_WRONLY);
+  emit_at_result(&at, path, r < 0, saved, open_access(flags));
   errno = saved;
   return r;
 }
@@ -979,7 +1001,7 @@ int __openat64_2(int dirfd, const char *path, int flags) {
 FILE *fopen(const char *path, const char *mode) {
   FILE *r = NEXT(fopen)(path, mode);
   int saved = errno;
-  emit_open_result(path, r == NULL, saved, fopen_mode_written_only(mode));
+  emit_open_result(path, r == NULL, saved, fopen_access(mode));
   errno = saved;
   return r;
 }
@@ -987,10 +1009,44 @@ FILE *fopen(const char *path, const char *mode) {
 FILE *fopen64(const char *path, const char *mode) {
   FILE *r = NEXT(fopen64)(path, mode);
   int saved = errno;
-  emit_open_result(path, r == NULL, saved, fopen_mode_written_only(mode));
+  emit_open_result(path, r == NULL, saved, fopen_access(mode));
   errno = saved;
   return r;
 }
+
+/* The mkstemp family creates its file with an open inside libc that no hook
+   sees, and gcc, collect2 and lto-wrapper make their intermediates with it
+   (libiberty's make_temp_file calls mkstemps). The file it names is created
+   for reading and writing; without a record of that, an intermediate gone by
+   the time the trace is read would look like an input that went missing. */
+#define VCACHE_MKSTEMP_HOOK(name, params, args)            \
+  int name params {                                        \
+    if (NEXT(name) == NULL) {                              \
+      errno = ENOSYS;                                      \
+      return -1;                                           \
+    }                                                      \
+    int r = NEXT(name) args;                               \
+    int saved = errno;                                     \
+    if (r >= 0) {                                          \
+      emit_open_result(tmpl, 0, 0, VCACHE_ACCESS_READ | VCACHE_ACCESS_WRITE); \
+    }                                                      \
+    errno = saved;                                         \
+    return r;                                              \
+  }
+
+int mkstemp64(char *tmpl);
+int mkostemp64(char *tmpl, int flags);
+int mkstemps64(char *tmpl, int suffixlen);
+int mkostemps64(char *tmpl, int suffixlen, int flags);
+VCACHE_MKSTEMP_HOOK(mkstemp, (char *tmpl), (tmpl))
+VCACHE_MKSTEMP_HOOK(mkstemp64, (char *tmpl), (tmpl))
+VCACHE_MKSTEMP_HOOK(mkostemp, (char *tmpl, int flags), (tmpl, flags))
+VCACHE_MKSTEMP_HOOK(mkostemp64, (char *tmpl, int flags), (tmpl, flags))
+VCACHE_MKSTEMP_HOOK(mkstemps, (char *tmpl, int suffixlen), (tmpl, suffixlen))
+VCACHE_MKSTEMP_HOOK(mkstemps64, (char *tmpl, int suffixlen), (tmpl, suffixlen))
+VCACHE_MKSTEMP_HOOK(mkostemps, (char *tmpl, int suffixlen, int flags), (tmpl, suffixlen, flags))
+VCACHE_MKSTEMP_HOOK(mkostemps64, (char *tmpl, int suffixlen, int flags),
+                    (tmpl, suffixlen, flags))
 
 /* glibc before 2.33 exports none of stat, lstat, fstatat or their 64-bit
    forms, and before 2.28 no statx: its headers turned the calls into the
@@ -1110,7 +1166,7 @@ int faccessat(int dirfd, const char *path, int mode, int flags) {
   at_path_begin(&at, dirfd, path);
   int r = NEXT(faccessat)(dirfd, path, mode, flags);
   int saved = errno;
-  emit_at_result(&at, path, r != 0, saved, 0);
+  emit_at_result(&at, path, r != 0, saved, VCACHE_ACCESS_READ);
   errno = saved;
   return r;
 }
@@ -1121,7 +1177,7 @@ int fstatat(int dirfd, const char *path, struct stat *st, int flags) {
   at_path_begin(&at, dirfd, path);
   int r = next_fstatat(dirfd, path, st, flags);
   int saved = errno;
-  emit_at_result(&at, path, r != 0, saved, 0);
+  emit_at_result(&at, path, r != 0, saved, VCACHE_ACCESS_READ);
   errno = saved;
   return r;
 }
@@ -1164,7 +1220,7 @@ int fstatat64(int dirfd, const char *path, struct stat64 *st, int flags) {
   at_path_begin(&at, dirfd, path);
   int r = next_fstatat64(dirfd, path, st, flags);
   int saved = errno;
-  emit_at_result(&at, path, r != 0, saved, 0);
+  emit_at_result(&at, path, r != 0, saved, VCACHE_ACCESS_READ);
   errno = saved;
   return r;
 }
@@ -1185,7 +1241,7 @@ int statx(int dirfd, const char *path, int flags, unsigned int mask, struct stat
   at_path_begin(&at, dirfd, path);
   int r = real(dirfd, path, flags, mask, st);
   int saved = errno;
-  emit_at_result(&at, path, r != 0, saved, 0);
+  emit_at_result(&at, path, r != 0, saved, VCACHE_ACCESS_READ);
   errno = saved;
   return r;
 }
@@ -1236,7 +1292,7 @@ int __fxstatat(int ver, int dirfd, const char *path, struct stat *st, int flags)
   at_path_begin(&at, dirfd, path);
   int r = NEXT(__fxstatat)(ver, dirfd, path, st, flags);
   int saved = errno;
-  emit_at_result(&at, path, r != 0, saved, 0);
+  emit_at_result(&at, path, r != 0, saved, VCACHE_ACCESS_READ);
   errno = saved;
   return r;
 }
@@ -1248,7 +1304,7 @@ int __fxstatat64(int ver, int dirfd, const char *path, struct stat64 *st, int fl
   at_path_begin(&at, dirfd, path);
   int r = NEXT(__fxstatat64)(ver, dirfd, path, st, flags);
   int saved = errno;
-  emit_at_result(&at, path, r != 0, saved, 0);
+  emit_at_result(&at, path, r != 0, saved, VCACHE_ACCESS_READ);
   errno = saved;
   return r;
 }
@@ -1258,7 +1314,7 @@ ssize_t readlinkat(int dirfd, const char *path, char *buf, size_t n) {
   at_path_begin(&at, dirfd, path);
   ssize_t r = NEXT(readlinkat)(dirfd, path, buf, n);
   int saved = errno;
-  emit_at_result(&at, path, r < 0, saved, 0);
+  emit_at_result(&at, path, r < 0, saved, VCACHE_ACCESS_READ);
   errno = saved;
   return r;
 }
@@ -1338,7 +1394,7 @@ int openat2(int dirfd, const char *path, const struct open_how *how, size_t size
   int saved = errno;
   uint64_t flags = 0;
   if (r >= 0 && how != NULL && size >= sizeof flags) memcpy(&flags, how, sizeof flags);
-  emit_at_result(&at, path, r < 0, saved, r >= 0 && (flags & O_ACCMODE) == O_WRONLY);
+  emit_at_result(&at, path, r < 0, saved, open_access((int)flags));
   errno = saved;
   return r;
 }

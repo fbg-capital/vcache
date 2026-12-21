@@ -198,7 +198,9 @@ Of the trace, these are dropped:
   dropped this way, the compiler's own (as `<compiler> -E -v` lists them)
   included: `/usr/include` and `/usr/local/include` change with the packages
   installed, not with the compiler, so the prefix itself is never dropped;
-- files opened for writing only (`W`) and directories;
+- what was only written (a `W` record alone: the tracer writes `W` for an
+  open that may write or create the file, and `R` as well when it may read it)
+  and directories;
 - absent paths directly in a `PATH` directory that are named as one of the
   compiler's executables (`as`, `cc1`, the driver's own name and so on): gcc's
   driver looks for itself and its tools along `PATH`, and which ones run is the
