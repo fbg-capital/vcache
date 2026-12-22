@@ -39,7 +39,7 @@ namespace {
 
 // Bumped whenever the key derivation or blob layout changes, so old entries are
 // ignored rather than misinterpreted.
-constexpr std::string_view kCacheKeyVersion = "vcache-key-v11";
+constexpr std::string_view kCacheKeyVersion = "vcache-key-v12";
 constexpr std::string_view kPchIdentityVersion = "vcache-pch-identity-v1";
 
 // Runs the compiler unchanged and returns its exit code. The fallback path for
@@ -54,6 +54,11 @@ int RunPassthrough(const std::vector<std::string>& argv) {
     return 127;
   }
   return result.exit_code;
+}
+
+std::string KeyedEnvValue(const std::string& name) {
+  const char* value = std::getenv(name.c_str());
+  return value != nullptr ? "=" + std::string(value) : std::string("unset");
 }
 
 std::string EnvOr(const char* name, const std::string& fallback) {
@@ -457,9 +462,8 @@ std::string ComputeKey(const args::CompilerArgs& parsed, const RootMap& roots,
   }
 
   for (const std::string& name : config.extra_env_vars) {
-    const char* value = std::getenv(name.c_str());
     feed(name);
-    feed(value != nullptr ? value : "");
+    feed(KeyedEnvValue(name));
   }
 
   // The preprocessed text shows what these did to the headers, but not to code
@@ -667,7 +671,7 @@ CompilerId ResolveCompilerId(const std::string& compiler,
 namespace {
 
 // Bumped independently of the compile key: the two never share entries.
-constexpr std::string_view kDepScanKeyVersion = "vcache-depscan-v6";
+constexpr std::string_view kDepScanKeyVersion = "vcache-depscan-v7";
 constexpr std::string_view kManifestHeader = "vcache-depmanifest-2";
 
 // One remembered state: the files a scan read, and where its answer is stored.
@@ -843,9 +847,8 @@ int RunDepScan(const std::vector<std::string>& argv, const Config& config,
     hasher.UpdateDelimited(arg);
   }
   for (const std::string& name : config.extra_env_vars) {
-    const char* value = std::getenv(name.c_str());
     hasher.UpdateDelimited(name);
-    hasher.UpdateDelimited(value != nullptr ? value : "");
+    hasher.UpdateDelimited(KeyedEnvValue(name));
   }
   const std::string key = hasher.Hex();
   VCACHE_LOG("dep scan key " + key + " for " + parsed.source);
@@ -1208,9 +1211,8 @@ std::string ComputeCxxManifestKey(const args::CompilerArgs& parsed, const RootMa
     hasher.UpdateDelimited(*digest);
   }
   for (const std::string& name : config.extra_env_vars) {
-    const char* value = std::getenv(name.c_str());
     hasher.UpdateDelimited(name);
-    hasher.UpdateDelimited(value != nullptr ? value : "");
+    hasher.UpdateDelimited(KeyedEnvValue(name));
   }
   for (const char* name : kIncludePathEnvVars) {
     const char* value = std::getenv(name);
@@ -1642,6 +1644,13 @@ RecordedInputs ReadCxxManifestInputs(const std::string& depfile_path,
     return inputs;
   }
   if (trace != nullptr) {
+    // Before the depfile fallback: a trace that saw an access it cannot state
+    // leaves the inputs unknown however complete the depfile looks.
+    if (!trace->untraceable.empty()) {
+      inputs.files.clear();
+      inputs.declined = trace->untraceable;
+      return inputs;
+    }
     if (auto untraced = FindUntracedFile(inputs.files, roots, *trace)) {
       if (require_trace) {
         inputs.declined = "the cold recording trace does not show " + *untraced + " being read";
@@ -1654,7 +1663,8 @@ RecordedInputs ReadCxxManifestInputs(const std::string& depfile_path,
       if (inputs.declined.empty()) {
         VCACHE_LOG("cxx manifest: recorded from the trace: " +
                    std::to_string(inputs.files.size()) + " files, " +
-                   std::to_string(inputs.absent.size()) + " absent paths");
+                   std::to_string(inputs.absent.size()) + " absent paths, " +
+                   std::to_string(inputs.dirs.size()) + " directories");
       }
       return inputs;
     }
@@ -1975,6 +1985,14 @@ int RunCompile(const std::vector<std::string>& argv, const Config& config,
         VCACHE_LOG("cxx manifest: " + which + " rejected: " + *appeared);
         continue;
       }
+      if (auto gone = FindMissingDirectory(manifest_states[i].dirs, roots)) {
+        VCACHE_LOG("cxx manifest: " + which + " rejected: " + *gone);
+        continue;
+      }
+      if (auto relisted = FindChangedListing(manifest_states[i].listings, roots)) {
+        VCACHE_LOG("cxx manifest: " + which + " rejected: " + *relisted);
+        continue;
+      }
       if (try_hit(manifest_states[i].result_key, which)) {
         if (config.read_only) return true;
         if (manifest_copy.layer != manifest_first_layer) {
@@ -2041,6 +2059,7 @@ int RunCompile(const std::vector<std::string>& argv, const Config& config,
   if (!cold_recording && pp_recording && !pp_recording->trace_log.empty()) {
     pp_options.env.emplace_back("VCACHE_TRACE_LOG", pp_recording->trace_log);
     pp_options.env.emplace_back(kTraceRecordsEnv, kTraceRecordsVersion);
+    pp_options.env.emplace_back(kTraceStartEnv, TraceStartNow());
     pp_options.env.emplace_back("VCACHE_TRACE_FORMAT",
                                PrepareTraceLog(pp_recording->trace_log) ? "mmap-v1" : "text");
     pp_options.env.emplace_back("LD_PRELOAD", pp_recording->tracer);
@@ -2199,6 +2218,7 @@ int RunCompile(const std::vector<std::string>& argv, const Config& config,
   if (!manifest_tracer.empty()) {
     compile_options.env.emplace_back("VCACHE_TRACE_LOG", trace_log);
     compile_options.env.emplace_back(kTraceRecordsEnv, kTraceRecordsVersion);
+    compile_options.env.emplace_back(kTraceStartEnv, TraceStartNow());
     compile_options.env.emplace_back("VCACHE_TRACE_FORMAT",
                                     PrepareTraceLog(trace_log) ? "mmap-v1" : "text");
     compile_options.env.emplace_back("LD_PRELOAD", manifest_tracer);
@@ -2396,7 +2416,8 @@ int RunCompile(const std::vector<std::string>& argv, const Config& config,
     // and before the lease goes, so a peer woken on the manifest key finds it.
     if (!manifest_key.empty() && manifest_inputs.declined.empty()) {
       StoreCxxManifest(cache, manifest_key,
-                       {key, std::move(manifest_inputs.files), std::move(manifest_inputs.absent)},
+                       {key, std::move(manifest_inputs.files), std::move(manifest_inputs.absent),
+                        std::move(manifest_inputs.dirs), std::move(manifest_inputs.listings)},
                        manifest_states, cache_dir, &media_failed);
     }
   } else {

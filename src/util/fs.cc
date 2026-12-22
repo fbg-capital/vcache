@@ -14,6 +14,9 @@
 #include <stdlib.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#if defined(__linux__)
+#include <sys/xattr.h>
+#endif
 #include <unistd.h>
 #if defined(__APPLE__)
 #include <mach-o/dyld.h>
@@ -66,6 +69,15 @@ mode_t ProcessUmask() {
 }
 
 mode_t DefaultFileMode() { return static_cast<mode_t>(0666 & ~ProcessUmask()); }
+
+bool HasDefaultAcl(const std::string& dir) {
+#if defined(__linux__)
+  return ::getxattr(dir.empty() ? "." : dir.c_str(), "system.posix_acl_default", nullptr, 0) >= 0;
+#else
+  (void)dir;
+  return false;
+#endif
+}
 
 bool AddExecuteBitsUnderUmask(const std::string& path) {
   struct stat st;
@@ -637,9 +649,12 @@ std::optional<std::string> FindInPath(const std::string& name,
   const char* path_env = std::getenv("PATH");
   if (path_env == nullptr) return std::nullopt;
 
-  for (const std::string& dir : Split(path_env, ':', /*skip_empty=*/true)) {
-    std::string candidate = dir + "/" + name;
-    if (::access(candidate.c_str(), X_OK) != 0) continue;
+  // As execvp searches: an empty entry is the working directory, and only an
+  // executable regular file is a candidate -- a directory is searchable, not
+  // runnable.
+  for (const std::string& entry : Split(path_env, ':', /*skip_empty=*/false)) {
+    std::string candidate = (entry.empty() ? std::string(".") : entry) + "/" + name;
+    if (!IsExecutableFile(candidate)) continue;
     // Skip a candidate that is really this vcache binary, otherwise a
     // `ln -s vcache g++` masquerade setup would recurse forever.
     if (!exclude_realpath.empty()) {

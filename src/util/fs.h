@@ -33,6 +33,10 @@ mode_t DefaultFileMode();
 // The process umask, read once.
 mode_t ProcessUmask();
 
+// True when `dir` carries a default ACL, which sets the mode of a file made in
+// it in place of the umask.
+bool HasDefaultAcl(const std::string& dir);
+
 // Marks `path` executable the way a linker would have created it: execute for
 // each of owner, group and other that DefaultFileMode() lets read. Adding all
 // three regardless would publish 0711 under umask 077, a binary other users can

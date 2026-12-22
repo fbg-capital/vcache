@@ -178,8 +178,8 @@ using core::RootMap;
 // Both bump together. A hit usually follows a manifest state to its entry key
 // without recomputing it, so an entry key bump alone would still lead an older
 // vcache from a v1 manifest into an entry whose sidecar section it skips.
-constexpr std::string_view kCacheKeyVersion = "vcache-rust-key-v8";
-constexpr std::string_view kManifestKeyVersion = "vcache-rust-manifest-v6";
+constexpr std::string_view kCacheKeyVersion = "vcache-rust-key-v9";
+constexpr std::string_view kManifestKeyVersion = "vcache-rust-manifest-v7";
 
 // Measured on a large Rust workspace's dev build: thresholds of 1, 2 and 4 MiB
 // gave the same warm build, 8 MiB and above a slower one, and the trimmer's
@@ -324,9 +324,8 @@ void HashInvocation(const args::RustcArgs& parsed, const RootMap& roots,
 
 void HashExtraEnv(const core::Config& config, hash::Hasher* hasher) {
   for (const std::string& name : config.extra_env_vars) {
-    const char* value = std::getenv(name.c_str());
     hasher->UpdateDelimited(name);
-    hasher->UpdateDelimited(value != nullptr ? value : "");
+    hasher->UpdateDelimited(core::KeyedEnvValue(name));
   }
 }
 

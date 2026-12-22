@@ -202,6 +202,19 @@ C/C++ manifest key and the PCH identities), `vcache-rust-key-v8` and
 `vcache-rust-manifest-v6`, and `vcache-link-v7`: link entries recorded before
 could omit an input the recorder could not read, or reduce a traced `..`
 lexically. Every C/C++, Rust and link entry misses once after the upgrade.
+Later fixes on the same branch moved each namespace again before any release,
+to versions no build had written: `vcache-key-v12`, `vcache-depscan-v7`,
+`vcache-rust-key-v9` and `vcache-rust-manifest-v7` (a keyed environment
+variable set to empty is no longer keyed as unset), and `vcache-link-v8`. So
+no cache a build of the branch wrote under the earlier rules can answer.
+
+A lookup copies a committed slot while a store may be replacing it, and uses
+only that copy. The copy answers only if its identity is the one looked up and
+its checksum is the BLAKE3 digest of its own identity and digest bytes. A copy
+torn between two payloads mixes bytes of both, and passes only if the mixture
+equals one whole payload -- a digest some store wrote for that identity --
+or collides in BLAKE3. So a torn copy reads as a miss, and no seqlock is
+needed.
 
 The complete identity, content digest and
 before/after recording checks are preserved. The settling check also applies to

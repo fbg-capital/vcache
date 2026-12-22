@@ -10,6 +10,7 @@
 // reason, and a path wrongly dropped makes a hit unsound.
 #pragma once
 
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -26,15 +27,25 @@ struct LinkTrace {
   // Executables that ran, whose content is part of the toolchain identity.
   std::vector<std::string> tools;
 
-  // Paths a process of the link created. One of `inputs` that is gone after
-  // the link is the toolchain's own intermediate only if it is here: a file
-  // opened to write may be one the link only read. Sorted and deduplicated.
-  std::vector<std::string> created;
+  // Directories found where a file or a directory was looked for, which must
+  // stay directories: a plugin that finds one may choose another output than
+  // one that finds nothing. Sorted and deduplicated.
+  std::vector<std::string> dirs;
+
+  // Paths one of `inputs` may be missing at after the link: the toolchain's own
+  // intermediates (VanishablePaths). Sorted.
+  std::vector<std::string> vanishable;
+
+  // Directories a process listed, whose names are an input (ListingDigest):
+  // clang's driver lists GCC's install directory to choose the newest one.
+  // Sorted and deduplicated.
+  std::vector<std::string> listed;
 
   // Why the trace cannot describe what the link read, or empty: an access the
-  // tracer could not record as a path or an outcome (a U record), or a record
-  // that names an output or ignored state only once ".." is resolved, which
-  // through a symlink may be another file.
+  // tracer could not record as a path or an outcome (a U or Q record, or a
+  // process without the handshake), or a record that names an output or
+  // ignored state only once ".." is resolved, which through a symlink may be
+  // another file.
   std::string untraceable;
 };
 
@@ -42,14 +53,32 @@ struct LinkTrace {
 // relative one to the directory the process was in when it made the call.
 struct TraceRecords {
   std::vector<std::string> reads;   // R
+  std::vector<std::string> fresh_reads;  // N: read, and changed since the run began
   std::vector<std::string> absent;  // M
   std::vector<std::string> tools;   // P
+  std::vector<std::string> handshakes;  // H: one per P of a process that records every kind
   std::vector<std::string> loaded;   // L: shared objects the processes loaded
+  std::vector<std::string> search_absent;  // S: a loader or exec search candidate, absent
   std::vector<std::string> written;  // W: opened for writing
   std::vector<std::string> created;  // C: created by the call that opened it
-  std::vector<std::string> dirs;     // D: found to be a directory, or listed
+  std::vector<std::string> dirs;     // D: found to be a directory (listed, by an old tracer)
+  std::vector<std::string> listed;   // E: a directory listed
   std::vector<std::string> unsupported;  // U: an outcome no record can state
+  std::vector<std::string> unresolvable;  // Q: resolved in a way no record states
 };
+
+// The paths a reader may find gone after the run without a file the run read
+// going missing from its inputs: each was created by the run (C) and read only
+// once it had changed since the run began (N, never R). A file read and then
+// made again at its name, as moving an input aside and back does, was another
+// file when it was first read. Spelled as WithoutDotSegments gives them, sorted.
+std::vector<std::string> VanishablePaths(const TraceRecords& records);
+
+// Why the records cannot stand for every process of the run, or empty: a Q
+// record, whatever it names, or a process that announced itself (P) without
+// the handshake (H) of a tracer writing every kind -- one that dropped
+// VCACHE_TRACE_RECORDS, or an older tracer chosen by VCACHE_TRACER.
+std::string TraceProtocolGap(const TraceRecords& records);
 
 // `raw` without "." components and doubled separators, which never change what
 // a path names, and with its ".." kept. A trailing "/" or "/." stays: it asks
@@ -64,11 +93,28 @@ bool HasParentComponent(const std::string& path);
 // a shell opening /dev/tty with no terminal.
 std::string UntraceableAccess(const std::vector<std::string>& unsupported);
 
+// The listings of a trace (E) that say something about the inputs, spelled as
+// WithoutDotSegments gives them, sorted: a listing of process or kernel state
+// (/proc/self/fd) does not. `untraceable` gets why one cannot be trusted: a
+// path that is ignored state only through "..".
+std::vector<std::string> SelectListings(const std::vector<std::string>& listed,
+                                        std::string* untraceable);
+
+// The digest of the names in directory `dir`, sorted, "." and ".." left out;
+// nullopt when it cannot be listed. What a listing found is checked by it.
+std::optional<std::string> ListingDigest(const std::string& dir);
+
 // The variable, and its value, that ask the tracer for every record kind of
 // TraceRecords; without it a process records R, M (ENOENT), P, L, W and listed
 // D only, for readers that refuse a kind they do not know.
 inline constexpr const char* kTraceRecordsEnv = "VCACHE_TRACE_RECORDS";
 inline constexpr const char* kTraceRecordsVersion = "2";
+
+// The variable that tells the tracer when the run began, and its value now:
+// nanoseconds of CLOCK_REALTIME_COARSE, the clock the kernel stamps files
+// with, so a file changed after it has a ctime no earlier.
+inline constexpr const char* kTraceStartEnv = "VCACHE_TRACE_START";
+std::string TraceStartNow();
 
 // Initializes mapped transport before launching any writer. False selects
 // legacy text for the whole invocation; the caller must override the format

@@ -22,9 +22,18 @@
  *                                                       an input all the same
  *   C  a path the call that opened it created       -- a reader may excuse
  *                                                       its absence afterwards
- *   D  a directory that was found or listed         -- not an input
+ *   N  as R, for a file changed since the run began -- not content from
+ *                                                       before the run
+ *   D  a directory that was found                   -- it must stay one
+ *   E  a directory that was listed                  -- its names are an input
+ *   S  a search candidate passed over, absent       -- the loader's or exec's
+ *                                                       search; its ABSENCE is
+ *                                                       an input of a link
+ *   H  the process records every kind above         -- one per P
  *   U  a call whose outcome no record states        -- the trace cannot
  *                                                       describe the inputs
+ *   Q  a path resolved in a way no record states    -- likewise, whatever the
+ *                                                       path names
  *
  * The second is the half a "record what was read" manifest cannot express, and
  * it is what makes a later hit unsound: -lfoo resolves to /usr/lib/libfoo.so
@@ -48,6 +57,7 @@
 #include <pthread.h>
 #include <signal.h>
 #include <stdarg.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -81,9 +91,13 @@ static __thread struct {
   volatile sig_atomic_t pid;
   volatile sig_atomic_t emitting;
   volatile sig_atomic_t fork_pending;
+  /* Inside announce_loaded_objects, whose records must not start another. */
+  volatile sig_atomic_t announcing;
   char *chunk;
   uint32_t offset;
 } trace_thread __attribute__((tls_model("initial-exec")));
+
+static int loader_scan_lock;
 
 #ifdef VCACHE_TRACE_TEST_HOOK
 extern int vcache_trace_test_phase(const char *phase);
@@ -355,6 +369,9 @@ static void trace_after_fork_in_child(void) {
     trace_thread.pid = 0;
   }
   trace_thread.fork_pending = 0;
+  trace_thread.announcing = 0;
+  /* A thread of the parent that was announcing does not exist here. */
+  __atomic_store_n(&loader_scan_lock, 0, __ATOMIC_RELEASE);
   errno = saved;
 }
 
@@ -664,7 +681,11 @@ static void emit_record(char kind, const char *path) {
   }
 }
 
+static int extended_records;
+static void announce_new_objects(void);
+
 static void emit(char kind, const char *path) {
+  if (extended_records) announce_new_objects();
   if (__atomic_load_n(&log_init_state, __ATOMIC_ACQUIRE) == -1 &&
       trace_mode == VCACHE_TRACE_TEXT) {
     emit_record(kind, path);
@@ -707,13 +728,28 @@ static void emit(char kind, const char *path) {
 }
 
 /* Set when this process was started with VCACHE_TRACE_RECORDS=2, as vcache
-   starts what it traces: the records of a reader that knows C and U, a D for
-   any directory found, an M for ENOTDIR and "x/" probes. Without it the tracer
-   writes the records it wrote before those existed -- R, M for ENOENT only, P,
-   L, W, and D for a listed directory -- which a reader that refuses an unknown
-   kind (sunbird's test audit) still accepts. Read once at load, as the log
-   name is. */
+   starts what it traces: the records of a reader that knows C, N, E, S, H, U
+   and Q, a D for any directory found, an M for ENOTDIR and "x/" probes.
+   Without it the tracer writes the records it wrote before those existed --
+   R, M for ENOENT only, P, L, W, and D for a listed directory -- which a
+   reader that refuses an unknown kind (sunbird's test audit) still accepts.
+   Read once at load, as the log name is. */
 static int extended_records;
+
+/* VCACHE_TRACE_START: when the traced run began, in nanoseconds of the coarse
+   realtime clock the kernel stamps files with; 0 when unknown. A file whose
+   ctime is not before it may hold what the run wrote, and is read as N. */
+static long long trace_start_ns;
+
+static long long ctime_ns(const struct stat *st) {
+  return (long long)st->st_ctim.tv_sec * 1000000000LL + st->st_ctim.tv_nsec;
+}
+
+/* Whether a file with this ctime changed after the run began. Unknown counts
+   as before: an N excuses what an R does not. */
+static int changed_in_run(long long changed_ns) {
+  return trace_start_ns > 0 && changed_ns >= trace_start_ns;
+}
 
 /* `path` with a "/" after it, so a reader checks for a directory there. */
 static void emit_directory_probe(char kind, const char *path) {
@@ -763,19 +799,29 @@ static void emit_failure(const char *path, int saved_errno, int wants_directory)
    creation says the file did not exist before this call, so a reader may
    excuse its absence afterwards: a toolchain's intermediate, gone by the time
    the trace is read. A write alone does not: opening an existing file
-   read-write reads what was there. A directory is no input, and a reader
-   tells it from a file read that a directory replaced. */
+   read-write reads what was there. A read of a file changed since the run
+   began is an N, which a reader needs as well before it excuses a path that
+   is gone: what was read there before the run made it anew was another file.
+   A directory is no input, and a reader tells it from a file read that a
+   directory replaced. */
 #define VCACHE_ACCESS_READ 1
 #define VCACHE_ACCESS_WRITE 2
 #define VCACHE_ACCESS_CREATED 4
 #define VCACHE_ACCESS_DIRECTORY 8
 #define VCACHE_ACCESS_WANTS_DIRECTORY 16
 #define VCACHE_ACCESS_UNSUPPORTED 32
+#define VCACHE_ACCESS_FRESH 64
+#define VCACHE_ACCESS_UNRESOLVABLE 128
 
 #ifdef O_TMPFILE
 #define VCACHE_IS_TMPFILE(flags) (((flags) & O_TMPFILE) == O_TMPFILE)
 #else
 #define VCACHE_IS_TMPFILE(flags) 0
+#endif
+#ifdef O_PATH
+#define VCACHE_IS_PATH_ONLY(flags) (((flags) & O_PATH) == O_PATH)
+#else
+#define VCACHE_IS_PATH_ONLY(flags) 0
 #endif
 
 /* Whether open's variadic mode argument is there to be forwarded. */
@@ -783,81 +829,102 @@ static int takes_mode(int flags) {
   return (flags & O_CREAT) != 0 || VCACHE_IS_TMPFILE(flags);
 }
 
+/* O_PATH ignores every flag but O_CLOEXEC, O_DIRECTORY and O_NOFOLLOW: such an
+   open neither creates nor writes; it finds the path. */
 static int open_access(int flags) {
   /* O_TMPFILE names the directory the unnamed file is made in. */
   if (VCACHE_IS_TMPFILE(flags)) return VCACHE_ACCESS_DIRECTORY | VCACHE_ACCESS_WANTS_DIRECTORY;
+  const int wants_directory = (flags & O_DIRECTORY) ? VCACHE_ACCESS_WANTS_DIRECTORY : 0;
+  if (VCACHE_IS_PATH_ONLY(flags)) return VCACHE_ACCESS_READ | wants_directory;
   const int mode = flags & O_ACCMODE;
   int how = mode == O_WRONLY ? 0 : VCACHE_ACCESS_READ;
   if (mode != O_RDONLY || (flags & (O_CREAT | O_TRUNC)) != 0) how |= VCACHE_ACCESS_WRITE;
-  if (flags & O_DIRECTORY) how |= VCACHE_ACCESS_WANTS_DIRECTORY;
-  return how;
+  return how | wants_directory;
 }
 
-/* Whether nothing is at `path` now, asked before an open that may create it.
-   A successful create then made the file. A writer that creates it in between
-   changes the link's inputs while it runs, which the cache does not promise
-   to notice. A dangling symlink counts as nothing: O_CREAT makes its target. */
-static int nothing_at(int dirfd, const char *path) {
-  path = maybe_null(path);
-  if (path == NULL || *path == '\0') return 0;
-  const int saved = errno;
-  const int absent = syscall(SYS_faccessat, dirfd, path, F_OK) != 0 && errno == ENOENT;
-  errno = saved;
-  return absent;
+/* O_CREAT and O_EXCL, which fail unless this call makes the file. */
+static int creation_proven(int flags) {
+  return (flags & (O_CREAT | O_EXCL)) == (O_CREAT | O_EXCL) && !VCACHE_IS_TMPFILE(flags) &&
+         !VCACHE_IS_PATH_ONLY(flags);
 }
 
-static int creates_new(int dirfd, const char *path, int flags) {
-  if (!(flags & O_CREAT)) return 0;
-  return (flags & O_EXCL) != 0 || nothing_at(dirfd, path);
+/* O_CREAT without O_EXCL makes the file only if nothing is there. The hook
+   then tries the call with O_EXCL first, which succeeds exactly when the plain
+   call would have made the file, and makes the plain call when it fails. A
+   file another process makes between the two is opened as an existing one,
+   which is no creation. Only for a reader of the new kinds. */
+static int creation_unproven(int flags) {
+  return extended_records && (flags & (O_CREAT | O_EXCL)) == O_CREAT &&
+         !VCACHE_IS_TMPFILE(flags) && !VCACHE_IS_PATH_ONLY(flags);
 }
 
-/* 1 when what `path` names relative to `dirfd`, following a final symlink, is
-   a directory; 0 when it is not or the kernel cannot say. */
-static int is_directory_at(int dirfd, const char *path) {
+/* 1 when what `path` names relative to `dirfd` is a directory, following a
+   final symlink unless `nofollow`; 0 when it is not or the kernel cannot say.
+   `changed` gets its ctime, 0 when there is none. */
+static int is_directory_at(int dirfd, const char *path, int nofollow, long long *changed) {
+  *changed = 0;
 #ifdef SYS_newfstatat
   path = maybe_null(path);
   if (path == NULL) return 0;
   const int saved = errno;
   struct stat st;
-  const long r = syscall(SYS_newfstatat, dirfd, path, &st, 0);
+  const long r = syscall(SYS_newfstatat, dirfd, path, &st, nofollow ? AT_SYMLINK_NOFOLLOW : 0);
   errno = saved;
-  return r == 0 && S_ISDIR(st.st_mode);
+  if (r != 0) return 0;
+  *changed = ctime_ns(&st);
+  return S_ISDIR(st.st_mode);
 #else
   (void)dirfd;
   (void)path;
+  (void)nofollow;
   return 0;
 #endif
-}
-
-static int fd_is_directory(int fd) {
-  if (fd < 0) return 0;
-  const int saved = errno;
-  struct stat st;
-  const long r = syscall(SYS_fstat, fd, &st);
-  errno = saved;
-  return r == 0 && S_ISDIR(st.st_mode);
 }
 
 /* `how` for a successful open of `fd` with `flags`. */
 static int opened_how(int fd, int flags, int created) {
   int how = open_access(flags);
-  if (created) how |= VCACHE_ACCESS_CREATED;
-  if (fd_is_directory(fd)) how |= VCACHE_ACCESS_DIRECTORY;
+  if (created) how |= VCACHE_ACCESS_CREATED | VCACHE_ACCESS_FRESH;
+  if (fd < 0) return how;
+  const int saved = errno;
+  struct stat st;
+  const long r = syscall(SYS_fstat, fd, &st);
+  errno = saved;
+  if (r != 0) return how;
+  if (S_ISDIR(st.st_mode)) how |= VCACHE_ACCESS_DIRECTORY;
+  if (changed_in_run(ctime_ns(&st))) how |= VCACHE_ACCESS_FRESH;
   return how;
 }
 
-/* `how` for a successful stat that returned `mode`. A symlink that an lstat
-   found is classified by what it names, which is what a reader hashes. */
-static int stat_how(int dirfd, const char *path, mode_t mode, int nofollow) {
-  if (S_ISDIR(mode) || (nofollow && S_ISLNK(mode) && is_directory_at(dirfd, path))) {
-    return VCACHE_ACCESS_READ | VCACHE_ACCESS_DIRECTORY;
+/* `how` for a successful stat that returned `mode` and `changed_ns`. A symlink
+   that an lstat found is classified by what it names, which is what a reader
+   hashes. */
+static int stat_how(int dirfd, const char *path, mode_t mode, long long changed_ns,
+                    int nofollow) {
+  if (nofollow && S_ISLNK(mode)) {
+    long long target_changed;
+    if (is_directory_at(dirfd, path, 0, &target_changed)) {
+      return VCACHE_ACCESS_READ | VCACHE_ACCESS_DIRECTORY;
+    }
+    if (target_changed > changed_ns) changed_ns = target_changed;
   }
-  return VCACHE_ACCESS_READ;
+  if (S_ISDIR(mode)) return VCACHE_ACCESS_READ | VCACHE_ACCESS_DIRECTORY;
+  return VCACHE_ACCESS_READ | (changed_in_run(changed_ns) ? VCACHE_ACCESS_FRESH : 0);
 }
+
+/* stat_how for a struct stat or stat64 the call filled. */
+#define STAT_HOW(dirfd, path, st, nofollow)                                           \
+  stat_how(dirfd, path, (st)->st_mode,                                                \
+           (long long)(st)->st_ctim.tv_sec * 1000000000LL + (st)->st_ctim.tv_nsec, \
+           nofollow)
 
 /* `how` for a successful call that says only that `path` is there. */
 static int found_how(int dirfd, const char *path) {
-  return VCACHE_ACCESS_READ | (is_directory_at(dirfd, path) ? VCACHE_ACCESS_DIRECTORY : 0);
+  long long changed;
+  if (is_directory_at(dirfd, path, 0, &changed)) {
+    return VCACHE_ACCESS_READ | VCACHE_ACCESS_DIRECTORY;
+  }
+  return VCACHE_ACCESS_READ | (changed_in_run(changed) ? VCACHE_ACCESS_FRESH : 0);
 }
 
 static int fopen_access(const char *mode) {
@@ -870,18 +937,19 @@ static int fopen_access(const char *mode) {
   return how;
 }
 
-/* "w" and "a" create a missing file; "x" (glibc's "wx") only a new one. */
-static int fopen_creates_new(const char *path, const char *mode) {
+/* Only glibc's "x" proves a creation: "w" and "a" also open an existing file. */
+static int fopen_creates_new(const char *mode) {
   mode = maybe_null(mode);
   if (mode == NULL || (mode[0] != 'w' && mode[0] != 'a')) return 0;
-  return strchr(mode, 'x') != NULL || nothing_at(AT_FDCWD, path);
+  return strchr(mode, 'x') != NULL;
 }
 
 static int fopened_how(FILE *file, const char *mode, int created) {
-  int how = fopen_access(mode);
-  if (created) how |= VCACHE_ACCESS_CREATED;
-  if (file != NULL && fd_is_directory(fileno(file))) how |= VCACHE_ACCESS_DIRECTORY;
-  return how;
+  const int how = fopen_access(mode);
+  if (file == NULL) return how | (created ? VCACHE_ACCESS_CREATED : 0);
+  /* The descriptor's metadata, with the access the mode string asked for. */
+  return how | (opened_how(fileno(file), O_RDONLY, created) &
+                (VCACHE_ACCESS_DIRECTORY | VCACHE_ACCESS_FRESH | VCACHE_ACCESS_CREATED));
 }
 
 static void emit_open_result(const char *path, int failed, int saved_errno, int how) {
@@ -892,6 +960,10 @@ static void emit_open_result(const char *path, int failed, int saved_errno, int 
     }
     if (how & VCACHE_ACCESS_WRITE) emit('W', path);
     if (how & (VCACHE_ACCESS_READ | VCACHE_ACCESS_DIRECTORY)) emit('R', path);
+    return;
+  }
+  if (how & VCACHE_ACCESS_UNRESOLVABLE) {
+    emit('Q', path);
     return;
   }
   if (how & VCACHE_ACCESS_UNSUPPORTED) {
@@ -908,7 +980,7 @@ static void emit_open_result(const char *path, int failed, int saved_errno, int 
   }
   if (how & VCACHE_ACCESS_CREATED) emit('C', path);
   if (how & VCACHE_ACCESS_WRITE) emit('W', path);
-  if (how & VCACHE_ACCESS_READ) emit('R', path);
+  if (how & VCACHE_ACCESS_READ) emit((how & VCACHE_ACCESS_FRESH) ? 'N' : 'R', path);
 }
 
 /* The directory `dirfd` names, written to `out` with a trailing '/', and its
@@ -969,7 +1041,8 @@ static void emit_at_result(struct at_path *at, const char *path, int failed,
   /* An empty path names no file: without AT_EMPTY_PATH it is ENOENT by
      definition, with it the descriptor's file was recorded at its open. */
   if (path == NULL || *path == '\0') return;
-  if (failed && saved_errno == EEXIST && !(how & VCACHE_ACCESS_UNSUPPORTED)) return;
+  if (failed && saved_errno == EEXIST &&
+      !(how & (VCACHE_ACCESS_UNSUPPORTED | VCACHE_ACCESS_UNRESOLVABLE))) return;
   if (failed && !extended_records && saved_errno != ENOENT) return;
   if (!at->dir_known || !append_path(at->buf, at->dir_used, sizeof at->buf, path)) {
     mark_incomplete();
@@ -988,16 +1061,20 @@ static int stats_descriptor(const char *path, int flags) {
 
 /* The next definition of `sym`, looked up once. Each expansion owns its own
    pointer, so a hook expands this once into a local; the pointer is published
-   atomically, as two threads may look it up at once. */
+   atomically, as two threads may look it up at once. A symbol the next objects
+   lack is remembered as missing too: a later call, from a signal handler or a
+   fork child, must not enter the dynamic loader again. */
+#define VCACHE_NEXT_MISSING ((void *)(uintptr_t)1)
 #define NEXT(sym)                                                          \
   ({                                                                       \
-    static __typeof__(&sym) next_##sym;                                    \
-    __typeof__(&sym) found_##sym = __atomic_load_n(&next_##sym, __ATOMIC_ACQUIRE); \
+    static void *next_##sym;                                               \
+    void *found_##sym = __atomic_load_n(&next_##sym, __ATOMIC_ACQUIRE);    \
     if (found_##sym == NULL) {                                             \
-      found_##sym = (__typeof__(&sym))dlsym(RTLD_NEXT, #sym);              \
+      found_##sym = dlsym(RTLD_NEXT, #sym);                                \
+      if (found_##sym == NULL) found_##sym = VCACHE_NEXT_MISSING;          \
       __atomic_store_n(&next_##sym, found_##sym, __ATOMIC_RELEASE);        \
     }                                                                      \
-    found_##sym;                                                           \
+    (__typeof__(&sym))(found_##sym == VCACHE_NEXT_MISSING ? NULL : found_##sym); \
   })
 
 typedef pid_t (*fork_function)(void);
@@ -1046,6 +1123,165 @@ static int is_vdso(const struct dl_phdr_info *info) {
   return (uintptr_t)info->dlpi_phdr == ehdr + ((const ElfW(Ehdr) *)ehdr)->e_phoff;
 }
 
+/* What `path` is, without changing errno: 0 when stat finds it (filling `st`),
+   else the error. */
+static int stat_error(const char *path, struct stat *st) {
+#ifdef SYS_newfstatat
+  const int saved = errno;
+  const long r = syscall(SYS_newfstatat, AT_FDCWD, path, st, 0);
+  const int error = r == 0 ? 0 : errno;
+  errno = saved;
+  return error;
+#else
+  (void)path;
+  (void)st;
+  return ENOSYS;
+#endif
+}
+
+/* `dir` "/" `name` in `out`; 0 when it does not fit. */
+static int join_path(char *out, size_t size, const char *dir, size_t dir_length,
+                     const char *name) {
+  const size_t name_length = strlen(name);
+  if (dir_length + 1 + name_length >= size) return 0;
+  memcpy(out, dir, dir_length);
+  out[dir_length] = '/';
+  memcpy(out + dir_length + 1, name, name_length + 1);
+  return 1;
+}
+
+/* A search candidate: S when nothing is there, which is an input of a link
+   (something appearing there is found first); L when another file is there,
+   whose bytes the search may have passed over for a reason that can change; D
+   for a directory; U when the kernel cannot say. A file that is the one found
+   (`found`, same device and inode) needs no record. */
+static void emit_search_candidate(const char *candidate, const struct stat *found) {
+  struct stat st;
+  const int error = stat_error(candidate, &st);
+  if (error == ENOENT || error == ENOTDIR) {
+    emit('S', candidate);
+  } else if (error != 0) {
+    emit('U', candidate);
+  } else if (S_ISDIR(st.st_mode)) {
+    emit('D', candidate);
+  } else if (found == NULL || st.st_dev != found->st_dev || st.st_ino != found->st_ino) {
+    emit('L', candidate);
+  }
+}
+
+/* The directories the dynamic loader searches for a DT_NEEDED name or a
+   dlopen without a slash, gathered over every loaded object (each one's
+   DT_RPATH and DT_RUNPATH, LD_LIBRARY_PATH as the loader read it at startup,
+   and the system directories), as glibc reports them (RTLD_DI_SERINFO, with
+   $ORIGIN expanded). Rebuilt by each scan, which holds the scan lock. */
+#define VCACHE_SEARCH_DIRS_MAX 256
+#define VCACHE_SEARCH_BYTES 65536
+static char search_dir_bytes[VCACHE_SEARCH_BYTES];
+static size_t search_dir_begin[VCACHE_SEARCH_DIRS_MAX];
+static size_t search_dir_length[VCACHE_SEARCH_DIRS_MAX];
+/* 0 unknown, 1 absent (recorded), 2 there. */
+static unsigned char search_dir_state[VCACHE_SEARCH_DIRS_MAX];
+static size_t search_dir_count;
+static size_t search_dir_used;
+
+static void add_search_dir(const char *dir) {
+  size_t n = strlen(dir);
+  while (n > 1 && dir[n - 1] == '/') --n;
+  if (n == 0) return;
+  for (size_t i = 0; i < search_dir_count; ++i) {
+    if (search_dir_length[i] == n && memcmp(search_dir_bytes + search_dir_begin[i], dir, n) == 0) {
+      return;
+    }
+  }
+  if (search_dir_count == VCACHE_SEARCH_DIRS_MAX || search_dir_used + n + 1 > VCACHE_SEARCH_BYTES) {
+    mark_incomplete();
+    return;
+  }
+  memcpy(search_dir_bytes + search_dir_used, dir, n);
+  search_dir_bytes[search_dir_used + n] = '\0';
+  search_dir_begin[search_dir_count] = search_dir_used;
+  search_dir_length[search_dir_count] = n;
+  search_dir_state[search_dir_count] = 0;
+  ++search_dir_count;
+  search_dir_used += n + 1;
+}
+
+static void gather_search_dirs(void) {
+  search_dir_count = 0;
+  search_dir_used = 0;
+  for (struct link_map *map = _r_debug.r_map; map != NULL; map = map->l_next) {
+    Dl_serinfo sizes;
+    if (dlinfo(map, RTLD_DI_SERINFOSIZE, &sizes) != 0) {
+      mark_incomplete();
+      continue;
+    }
+    union {
+      Dl_serinfo info;
+      char bytes[8192];
+    } paths;
+    if (sizes.dls_size > sizeof paths) {
+      mark_incomplete();
+      continue;
+    }
+    paths.info.dls_size = sizes.dls_size;
+    paths.info.dls_cnt = sizes.dls_cnt;
+    if (dlinfo(map, RTLD_DI_SERINFO, &paths.info) != 0) {
+      mark_incomplete();
+      continue;
+    }
+    for (unsigned int i = 0; i < paths.info.dls_cnt; ++i) {
+      add_search_dir(paths.info.dls_serpath[i].dls_name);
+    }
+  }
+}
+
+/* Whether search directory `i` exists, recording its absence once. A
+   directory with a glibc-hwcaps tree is searched there first, in an order set
+   by the CPU, which no record states. */
+static int search_dir_there(size_t i) {
+  if (search_dir_state[i] == 0) {
+    const char *dir = search_dir_bytes + search_dir_begin[i];
+    struct stat st;
+    const int error = stat_error(dir, &st);
+    search_dir_state[i] = error == ENOENT || error == ENOTDIR ? 1 : 2;
+    if (search_dir_state[i] == 1) emit('S', dir);
+    if (search_dir_state[i] == 2 && strstr(dir, "/glibc-hwcaps/") == NULL) {
+      char hwcaps[VCACHE_RECORD_MAX];
+      if (join_path(hwcaps, sizeof hwcaps, dir, search_dir_length[i], "glibc-hwcaps")) {
+        const int hwcaps_error = stat_error(hwcaps, &st);
+        emit(hwcaps_error == ENOENT || hwcaps_error == ENOTDIR ? 'S' : 'U', hwcaps);
+      } else {
+        mark_incomplete();
+      }
+    }
+  }
+  return search_dir_state[i] == 2;
+}
+
+/* For a shared object found at `loaded`, its name in every other directory
+   the loader searches: a file installed in an earlier one is found instead. */
+static void emit_loader_search(const char *loaded) {
+  const char *slash = strrchr(loaded, '/');
+  if (slash == NULL || slash[1] == '\0') return;
+  const char *name = slash + 1;
+  const size_t loaded_dir_length = (size_t)(slash - loaded);
+  struct stat found;
+  const int found_known = stat_error(loaded, &found) == 0;
+  for (size_t i = 0; i < search_dir_count; ++i) {
+    const char *dir = search_dir_bytes + search_dir_begin[i];
+    if (search_dir_length[i] == loaded_dir_length && memcmp(dir, loaded, loaded_dir_length) == 0) {
+      continue;
+    }
+    if (!search_dir_there(i)) continue;
+    char candidate[VCACHE_RECORD_MAX];
+    if (!join_path(candidate, sizeof candidate, dir, search_dir_length[i], name)) {
+      mark_incomplete();
+      continue;
+    }
+    emit_search_candidate(candidate, found_known ? &found : NULL);
+  }
+}
+
 static int announce_object(struct dl_phdr_info *info, size_t size, void *data) {
   (void)size;
   (void)data;
@@ -1064,20 +1300,124 @@ static int announce_object(struct dl_phdr_info *info, size_t size, void *data) {
      libz/libzstd emit output bytes directly for compressed debug sections.
      Its own kind, so a reader that keys the toolchain another way can tell
      these apart from the files the process opened. */
-  if (info->dlpi_name[0] == '/') {
-    emit('L', info->dlpi_name);
-    return 0;
-  }
-  /* Found through a relative LD_LIBRARY_PATH or DT_RUNPATH entry, the name is
-     the one ld.so opened, relative to the directory the process started in. */
   char resolved[VCACHE_RECORD_MAX];
-  size_t used = cwd_prefix(resolved, sizeof resolved);
-  if (used == 0 || !append_path(resolved, used, sizeof resolved, info->dlpi_name)) {
-    mark_incomplete();
-    return 0;
+  const char *loaded = info->dlpi_name;
+  if (loaded[0] != '/') {
+    /* Found through a relative LD_LIBRARY_PATH or DT_RUNPATH entry, the name
+       is the one ld.so opened, relative to the directory the process started
+       in. */
+    size_t used = cwd_prefix(resolved, sizeof resolved);
+    if (used == 0 || !append_path(resolved, used, sizeof resolved, info->dlpi_name)) {
+      mark_incomplete();
+      return 0;
+    }
+    loaded = resolved;
   }
-  emit('L', resolved);
+  emit('L', loaded);
+  if (extended_records) emit_loader_search(loaded);
   return 0;
+}
+
+/* The loader's count of objects it has added, which grows with each dlopen. */
+static int read_loader_adds(struct dl_phdr_info *info, size_t size, void *data) {
+  if (size >= offsetof(struct dl_phdr_info, dlpi_adds) + sizeof info->dlpi_adds) {
+    *(unsigned long long *)data = info->dlpi_adds;
+  }
+  return 1;
+}
+
+static unsigned long long loader_adds(void) {
+  unsigned long long adds = 0;
+  dl_iterate_phdr(read_loader_adds, &adds);
+  return adds;
+}
+
+/* Set once the constructor has announced what the loader loaded before main. */
+static int loader_announced;
+static unsigned long long loader_adds_announced;
+static int loader_scan_lock;
+
+/* Announces every loaded object, with the loader's search for it. */
+static void announce_loaded_objects(unsigned long long adds) {
+  int unlocked = 0;
+  if (!__atomic_compare_exchange_n(&loader_scan_lock, &unlocked, 1, 0, __ATOMIC_ACQUIRE,
+                                   __ATOMIC_RELAXED)) {
+    return;  /* another thread is announcing; a later record sees the count again */
+  }
+  trace_thread.announcing = 1;
+  __atomic_store_n(&loader_adds_announced, adds, __ATOMIC_RELEASE);
+  if (extended_records) gather_search_dirs();
+  dl_iterate_phdr(announce_object, NULL);
+  trace_thread.announcing = 0;
+  __atomic_store_n(&loader_scan_lock, 0, __ATOMIC_RELEASE);
+}
+
+/* A plugin dlopen loads after the constructor ran: announced at the next
+   record, at its dlclose, or at exit, whichever comes first. */
+static void announce_new_objects(void) {
+  if (!__atomic_load_n(&loader_announced, __ATOMIC_ACQUIRE) || trace_thread.announcing) return;
+  const unsigned long long adds = loader_adds();
+  if (adds != __atomic_load_n(&loader_adds_announced, __ATOMIC_ACQUIRE)) {
+    announce_loaded_objects(adds);
+  }
+}
+
+int dlclose(void *handle) {
+  __typeof__(&dlclose) real = NEXT(dlclose);
+  if (real == NULL) return -1;
+  announce_new_objects();
+  return real(handle);
+}
+
+__attribute__((destructor)) static void announce_objects_at_exit(void) {
+  announce_new_objects();
+}
+
+/* The first word of /proc/self/cmdline, the name the process was run under. */
+static int read_program_name(char *out, size_t size) {
+  const int fd = (int)syscall(SYS_openat, AT_FDCWD, "/proc/self/cmdline", O_RDONLY | O_CLOEXEC);
+  if (fd < 0) return 0;
+  long n;
+  do { n = syscall(SYS_read, fd, out, size - 1); } while (n < 0 && errno == EINTR);
+  syscall(SYS_close, fd);
+  if (n <= 0) return 0;
+  out[n] = '\0';
+  return out[0] != '\0' && strlen(out) < (size_t)n;
+}
+
+/* A program run under a name without a slash was found along PATH, as
+   execvp searches it: every earlier candidate was absent (S) or could not run
+   (U), and the one that ran is read through that spelling (L), which a
+   symlink retargeted would change. A name not found along PATH was run some
+   other way, and these records are only extra. */
+static void emit_exec_search(void) {
+  char name[VCACHE_RECORD_MAX];
+  if (!read_program_name(name, sizeof name) || strchr(name, '/') != NULL) return;
+  const char *search = getenv("PATH");
+  if (search == NULL) search = "/bin:/usr/bin";
+  for (const char *entry = search;; ++entry) {
+    const char *end = strchr(entry, ':');
+    const size_t length = end != NULL ? (size_t)(end - entry) : strlen(entry);
+    char candidate[VCACHE_RECORD_MAX];
+    if (!join_path(candidate, sizeof candidate, length > 0 ? entry : ".", length > 0 ? length : 1,
+                   name)) {
+      mark_incomplete();
+      return;
+    }
+    struct stat st;
+    const int error = stat_error(candidate, &st);
+    if (error == ENOENT || error == ENOTDIR) {
+      emit('S', candidate);
+    } else if (error == 0 && S_ISREG(st.st_mode) &&
+               syscall(SYS_faccessat, AT_FDCWD, candidate, X_OK) == 0) {
+      emit('L', candidate);
+      return;
+    } else {
+      emit('U', candidate);
+    }
+    if (end == NULL) return;
+    entry = end;
+  }
 }
 
 /* The mkstemp family is looked up here, before the program runs: glibc
@@ -1088,15 +1428,36 @@ static void resolve_temporary_file_hooks(void);
 __attribute__((constructor)) static void announce_self(void) {
   const char *records = getenv("VCACHE_TRACE_RECORDS");
   extended_records = records != NULL && strcmp(records, "2") == 0;
+  const char *start = getenv("VCACHE_TRACE_START");
+  if (start != NULL) {
+    long long value = 0;
+    for (; *start >= '0' && *start <= '9' && value <= (LLONG_MAX - 9) / 10; ++start) {
+      value = value * 10 + (*start - '0');
+    }
+    if (*start == '\0') trace_start_ns = value;
+  }
   (void)resolve_fork();
+  (void)NEXT(dlclose);
   resolve_temporary_file_hooks();
   pthread_atfork(fsize_before_fork, NULL, after_fork_in_child);
+  const unsigned long long adds = loader_adds();
   char exe[4096];
   long n = syscall(SYS_readlinkat, AT_FDCWD, "/proc/self/exe", exe, sizeof exe - 1);
-  if (n > 0) { exe[n] = '\0'; emit('P', exe); }
-  dl_iterate_phdr(announce_object, NULL);
+  if (n > 0) {
+    exe[n] = '\0';
+    /* The handshake: this process writes the records its reader asked for. A
+       P with no H came from a process that does not. */
+    if (extended_records) emit('H', exe);
+    emit('P', exe);
+  }
+  if (extended_records) {
+    emit_exec_search();
+    /* Where the loader looks a name up before the system directories. */
+    emit_search_candidate("/etc/ld.so.cache", NULL);
+  }
+  announce_loaded_objects(adds);
+  __atomic_store_n(&loader_announced, 1, __ATOMIC_RELEASE);
 }
-
 /* The mode is forwarded whenever the call has one: O_TMPFILE takes one as
    O_CREAT does, and a missing one would make the unnamed file 0000. */
 #define VCACHE_OPEN_HOOK(name)                                             \
@@ -1108,8 +1469,14 @@ __attribute__((constructor)) static void announce_self(void) {
       m = (mode_t)va_arg(a, int);                                          \
       va_end(a);                                                           \
     }                                                                      \
-    const int created = creates_new(AT_FDCWD, path, flags);                \
-    int r = NEXT(name)(path, flags, m);                                    \
+    __typeof__(&name) real = NEXT(name);                                   \
+    int created = 0, r;                                                    \
+    if (creation_unproven(flags) && (r = real(path, flags | O_EXCL, m)) >= 0) { \
+      created = 1;                                                         \
+    } else {                                                               \
+      r = real(path, flags, m);                                            \
+      created = r >= 0 && creation_proven(flags);                          \
+    }                                                                      \
     int saved = errno;                                                     \
     emit_open_result(path, r < 0, saved, opened_how(r, flags, created));   \
     errno = saved;                                                         \
@@ -1127,8 +1494,14 @@ __attribute__((constructor)) static void announce_self(void) {
     }                                                                      \
     struct at_path at;                                                     \
     at_path_begin(&at, dirfd, path);                                       \
-    const int created = creates_new(dirfd, path, flags);                   \
-    int r = NEXT(name)(dirfd, path, flags, m);                             \
+    __typeof__(&name) real = NEXT(name);                                   \
+    int created = 0, r;                                                    \
+    if (creation_unproven(flags) && (r = real(dirfd, path, flags | O_EXCL, m)) >= 0) { \
+      created = 1;                                                         \
+    } else {                                                               \
+      r = real(dirfd, path, flags, m);                                     \
+      created = r >= 0 && creation_proven(flags);                          \
+    }                                                                      \
     int saved = errno;                                                     \
     emit_at_result(&at, path, r < 0, saved, opened_how(r, flags, created)); \
     errno = saved;                                                         \
@@ -1184,88 +1557,177 @@ int __openat64_2(int dirfd, const char *path, int flags) {
 }
 
 FILE *fopen(const char *path, const char *mode) {
-  const int created = fopen_creates_new(path, mode);
   FILE *r = NEXT(fopen)(path, mode);
   int saved = errno;
-  emit_open_result(path, r == NULL, saved, fopened_how(r, mode, created));
+  emit_open_result(path, r == NULL, saved,
+                   fopened_how(r, mode, r != NULL && fopen_creates_new(mode)));
   errno = saved;
   return r;
 }
 
 FILE *fopen64(const char *path, const char *mode) {
-  const int created = fopen_creates_new(path, mode);
   FILE *r = NEXT(fopen64)(path, mode);
   int saved = errno;
-  emit_open_result(path, r == NULL, saved, fopened_how(r, mode, created));
+  emit_open_result(path, r == NULL, saved,
+                   fopened_how(r, mode, r != NULL && fopen_creates_new(mode)));
   errno = saved;
   return r;
 }
 
+/* Kernel constants, for headers older than renameat2 (CentOS 7's). */
+#define VCACHE_RENAME_NOREPLACE 1U
+#define VCACHE_RENAME_EXCHANGE 2U
+#define VCACHE_RENAME_WHITEOUT 4U
+#if !defined(SYS_renameat2) && defined(__x86_64__)
+#define SYS_renameat2 316
+#elif !defined(SYS_renameat2) && defined(__aarch64__)
+#define SYS_renameat2 276
+#endif
+
 /* A rename moves the source's bytes to a new name: the source is read, and the
-   destination written, and created when nothing was there before. mold moves
-   an existing output aside, reopens it under the temporary name to write over
-   it, and moves it back; without these records that temporary would look like
-   an input that went missing. A directory renamed is a D on both sides. An
-   exchange is a U: each name ends with the other's bytes. Only for a reader
-   that asked for the new kinds, as the records are new. */
-static void emit_renamed(const char *from, const char *to, int failed, int saved_errno,
-                         int was_directory, int created, int exchange) {
-  if (!extended_records) return;
-  if (failed) {
-    emit_failure(from, saved_errno, 0);
+   destination written. mold moves an existing output aside, reopens it under
+   the temporary name to write over it, and moves it back; without records the
+   temporary would look like an input that went missing. The destination is
+   created only when nothing was there, which only RENAME_NOREPLACE proves, so
+   a plain rename is first tried as one (rename_trial). What no record states
+   is a U: a directory moved, with whatever was read below it; an exchange,
+   which leaves each name the other's bytes; a whiteout; and a failure other
+   than a missing source or destination directory, after which the tool goes
+   on some other way. Only for a reader that asked for the new kinds. */
+struct rename_trial {
+  int was_directory;
+  /* The source's ctime before the call; 0 when unknown. */
+  long long source_changed_ns;
+  int created;
+  /* The plain call is still to be made. */
+  int pending;
+  long result;
+};
+
+static struct rename_trial rename_try_noreplace(int from_dirfd, const char *from,
+                                                int to_dirfd, const char *to,
+                                                unsigned int flags) {
+  struct rename_trial trial = {0, 0, 0, 1, -1};
+  if (!extended_records) return trial;
+  trial.was_directory = is_directory_at(from_dirfd, from, 1, &trial.source_changed_ns);
+#ifdef SYS_renameat2
+  if (trial.was_directory || flags != 0) return trial;
+  const int saved = errno;
+  trial.result = syscall(SYS_renameat2, from_dirfd, from, to_dirfd, to, VCACHE_RENAME_NOREPLACE);
+  if (trial.result == 0) {
+    trial.created = 1;
+    trial.pending = 0;
+  }
+  errno = saved;
+#else
+  (void)to_dirfd;
+  (void)to;
+  (void)flags;
+#endif
+  return trial;
+}
+
+/* Whether lstat finds nothing at `path`: ENOENT or ENOTDIR. */
+static int nothing_at(const char *path) {
+#ifdef SYS_newfstatat
+  const int saved = errno;
+  struct stat st;
+  const long r = syscall(SYS_newfstatat, AT_FDCWD, path, &st, AT_SYMLINK_NOFOLLOW);
+  const int absent = r != 0 && (errno == ENOENT || errno == ENOTDIR);
+  errno = saved;
+  return absent;
+#else
+  (void)path;
+  return 0;
+#endif
+}
+
+/* The directory `path` is in, as a probe for a directory: "x/" for "x/name". */
+static void emit_parent_probe(char kind, const char *path) {
+  const char *slash = strrchr(path, '/');
+  if (slash == NULL || slash == path) return;
+  char parent[VCACHE_RECORD_MAX];
+  const size_t n = (size_t)(slash - path) + 1;
+  if (n >= sizeof parent) {
+    mark_incomplete();
     return;
   }
-  if (exchange) {
+  memcpy(parent, path, n);
+  parent[n] = '\0';
+  emit(kind, parent);
+}
+
+static void emit_renamed(const char *from, const char *to, int failed, int saved_errno,
+                         const struct rename_trial *trial, unsigned int flags) {
+  if (!extended_records) return;
+  if (trial->was_directory ||
+      (flags & (VCACHE_RENAME_EXCHANGE | VCACHE_RENAME_WHITEOUT)) != 0) {
     emit('U', from);
     emit('U', to);
     return;
   }
-  if (was_directory) {
-    emit('D', from);
-    emit('D', to);
+  if (failed) {
+    if ((saved_errno == ENOENT || saved_errno == ENOTDIR) && nothing_at(from)) {
+      /* Nothing at the source: the rename failed for that, and finds it once
+         something is there. */
+      emit('M', from);
+    } else if (saved_errno == ENOENT) {
+      /* The source is there, so the destination's directory is not. */
+      emit_parent_probe('M', to);
+    } else {
+      emit('U', from);
+      emit('U', to);
+    }
     return;
   }
-  emit_open_result(from, 0, 0, VCACHE_ACCESS_READ);
+  const int created = trial->created || (flags & VCACHE_RENAME_NOREPLACE) != 0;
+  emit_open_result(from, 0, 0,
+                   VCACHE_ACCESS_READ |
+                       (changed_in_run(trial->source_changed_ns) ? VCACHE_ACCESS_FRESH : 0));
   emit_open_result(to, 0, 0, VCACHE_ACCESS_WRITE | (created ? VCACHE_ACCESS_CREATED : 0));
 }
 
-int rename(const char *from, const char *to) {
-  const int was_directory = extended_records && is_directory_at(AT_FDCWD, from);
-  const int created = extended_records && nothing_at(AT_FDCWD, to);
-  int r = NEXT(rename)(from, to);
-  int saved = errno;
-  emit_renamed(from, to, r != 0, saved, was_directory, created, 0);
-  errno = saved;
-  return r;
-}
-
-/* Both names of a *at rename, resolved against their directories before the
-   call; the path of a side whose directory cannot be named is a lost record. */
-static void emit_renamed_at(struct at_path *from_at, const char *from, struct at_path *to_at,
-                            const char *to, int failed, int saved_errno, int was_directory,
-                            int created, int exchange) {
-  if (!extended_records) return;
+/* The record paths of both names of a rename, each resolved against its
+   directory before the call. False, with the loss marked, when a side's
+   directory cannot be named. */
+static int rename_record_paths(struct at_path *from_at, const char *from, struct at_path *to_at,
+                               const char *to) {
   from = maybe_null(from);
   to = maybe_null(to);
-  if (from == NULL || *from == '\0' || to == NULL || *to == '\0') return;
+  if (from == NULL || *from == '\0' || to == NULL || *to == '\0') return 0;
   if (!from_at->dir_known || !to_at->dir_known ||
       !append_path(from_at->buf, from_at->dir_used, sizeof from_at->buf, from) ||
       !append_path(to_at->buf, to_at->dir_used, sizeof to_at->buf, to)) {
     mark_incomplete();
-    return;
+    return 0;
   }
-  emit_renamed(from_at->buf, to_at->buf, failed, saved_errno, was_directory, created, exchange);
+  return 1;
+}
+
+int rename(const char *from, const char *to) {
+  struct at_path from_at, to_at;
+  at_path_begin(&from_at, AT_FDCWD, from);
+  at_path_begin(&to_at, AT_FDCWD, to);
+  struct rename_trial trial = rename_try_noreplace(AT_FDCWD, from, AT_FDCWD, to, 0);
+  int r = trial.pending ? NEXT(rename)(from, to) : (int)trial.result;
+  int saved = errno;
+  if (extended_records && rename_record_paths(&from_at, from, &to_at, to)) {
+    emit_renamed(from_at.buf, to_at.buf, r != 0, saved, &trial, 0);
+  }
+  errno = saved;
+  return r;
 }
 
 int renameat(int from_dirfd, const char *from, int to_dirfd, const char *to) {
   struct at_path from_at, to_at;
   at_path_begin(&from_at, from_dirfd, from);
   at_path_begin(&to_at, to_dirfd, to);
-  const int was_directory = extended_records && is_directory_at(from_dirfd, from);
-  const int created = extended_records && nothing_at(to_dirfd, to);
-  int r = NEXT(renameat)(from_dirfd, from, to_dirfd, to);
+  struct rename_trial trial = rename_try_noreplace(from_dirfd, from, to_dirfd, to, 0);
+  int r = trial.pending ? NEXT(renameat)(from_dirfd, from, to_dirfd, to) : (int)trial.result;
   int saved = errno;
-  emit_renamed_at(&from_at, from, &to_at, to, r != 0, saved, was_directory, created, 0);
+  if (extended_records && rename_record_paths(&from_at, from, &to_at, to)) {
+    emit_renamed(from_at.buf, to_at.buf, r != 0, saved, &trial, 0);
+  }
   errno = saved;
   return r;
 }
@@ -1282,13 +1744,12 @@ int renameat2(int from_dirfd, const char *from, int to_dirfd, const char *to, un
   struct at_path from_at, to_at;
   at_path_begin(&from_at, from_dirfd, from);
   at_path_begin(&to_at, to_dirfd, to);
-  const int was_directory = extended_records && is_directory_at(from_dirfd, from);
-  const int created = extended_records && nothing_at(to_dirfd, to);
-  int r = real(from_dirfd, from, to_dirfd, to, flags);
+  struct rename_trial trial = rename_try_noreplace(from_dirfd, from, to_dirfd, to, flags);
+  int r = trial.pending ? real(from_dirfd, from, to_dirfd, to, flags) : (int)trial.result;
   int saved = errno;
-  const unsigned int exchange = 2; /* RENAME_EXCHANGE */
-  emit_renamed_at(&from_at, from, &to_at, to, r != 0, saved, was_directory, created,
-                  (flags & exchange) != 0);
+  if (extended_records && rename_record_paths(&from_at, from, &to_at, to)) {
+    emit_renamed(from_at.buf, to_at.buf, r != 0, saved, &trial, flags);
+  }
   errno = saved;
   return r;
 }
@@ -1310,8 +1771,8 @@ int renameat2(int from_dirfd, const char *from, int to_dirfd, const char *to, un
     int r = real args;                                                  \
     int saved = errno;                                                  \
     if (r >= 0) {                                                       \
-      emit_open_result(tmpl, 0, 0,                                      \
-                       VCACHE_ACCESS_READ | VCACHE_ACCESS_WRITE | VCACHE_ACCESS_CREATED); \
+      emit_open_result(tmpl, 0, 0, VCACHE_ACCESS_READ | VCACHE_ACCESS_WRITE | \
+                       VCACHE_ACCESS_CREATED | VCACHE_ACCESS_FRESH);    \
     }                                                                   \
     errno = saved;                                                      \
     return r;                                                           \
@@ -1417,7 +1878,7 @@ static int next_fstatat64(int dirfd, const char *path, struct stat64 *st, int fl
 int stat(const char *path, struct stat *st) {
   int r = next_stat(path, st);
   int saved = errno;
-  emit_open_result(path, r != 0, saved, r == 0 ? stat_how(AT_FDCWD, path, st->st_mode, 0) : 0);
+  emit_open_result(path, r != 0, saved, r == 0 ? STAT_HOW(AT_FDCWD, path, st, 0) : 0);
   errno = saved;
   return r;
 }
@@ -1425,7 +1886,7 @@ int stat(const char *path, struct stat *st) {
 int lstat(const char *path, struct stat *st) {
   int r = next_lstat(path, st);
   int saved = errno;
-  emit_open_result(path, r != 0, saved, r == 0 ? stat_how(AT_FDCWD, path, st->st_mode, 1) : 0);
+  emit_open_result(path, r != 0, saved, r == 0 ? STAT_HOW(AT_FDCWD, path, st, 1) : 0);
   errno = saved;
   return r;
 }
@@ -1472,15 +1933,16 @@ int fstatat(int dirfd, const char *path, struct stat *st, int flags) {
   int r = next_fstatat(dirfd, path, st, flags);
   int saved = errno;
   emit_at_result(&at, path, r != 0, saved,
-                 r == 0 ? stat_how(dirfd, path, st->st_mode, flags & AT_SYMLINK_NOFOLLOW) : 0);
+                 r == 0 ? STAT_HOW(dirfd, path, st, flags & AT_SYMLINK_NOFOLLOW) : 0);
   errno = saved;
   return r;
 }
 
+/* A directory listed: what is in it is an input, which no record states. */
 DIR *opendir(const char *path) {
   DIR *r = NEXT(opendir)(path);
   int saved = errno;
-  if (r != NULL) emit('D', path); else emit_failure(path, saved, 1);
+  if (r != NULL) emit(extended_records ? 'E' : 'D', path); else emit_failure(path, saved, 1);
   errno = saved;
   return r;
 }
@@ -1498,7 +1960,7 @@ ssize_t readlink(const char *path, char *buf, size_t n) {
 int stat64(const char *path, struct stat64 *st) {
   int r = next_stat64(path, st);
   int saved = errno;
-  emit_open_result(path, r != 0, saved, r == 0 ? stat_how(AT_FDCWD, path, st->st_mode, 0) : 0);
+  emit_open_result(path, r != 0, saved, r == 0 ? STAT_HOW(AT_FDCWD, path, st, 0) : 0);
   errno = saved;
   return r;
 }
@@ -1506,7 +1968,7 @@ int stat64(const char *path, struct stat64 *st) {
 int lstat64(const char *path, struct stat64 *st) {
   int r = next_lstat64(path, st);
   int saved = errno;
-  emit_open_result(path, r != 0, saved, r == 0 ? stat_how(AT_FDCWD, path, st->st_mode, 1) : 0);
+  emit_open_result(path, r != 0, saved, r == 0 ? STAT_HOW(AT_FDCWD, path, st, 1) : 0);
   errno = saved;
   return r;
 }
@@ -1518,7 +1980,7 @@ int fstatat64(int dirfd, const char *path, struct stat64 *st, int flags) {
   int r = next_fstatat64(dirfd, path, st, flags);
   int saved = errno;
   emit_at_result(&at, path, r != 0, saved,
-                 r == 0 ? stat_how(dirfd, path, st->st_mode, flags & AT_SYMLINK_NOFOLLOW) : 0);
+                 r == 0 ? STAT_HOW(dirfd, path, st, flags & AT_SYMLINK_NOFOLLOW) : 0);
   errno = saved;
   return r;
 }
@@ -1544,11 +2006,17 @@ int statx(int dirfd, const char *path, int flags, unsigned int mask, struct stat
   if (r == 0) {
     uint32_t returned;
     uint16_t mode;
+    int64_t changed_seconds = 0;
+    uint32_t changed_nanoseconds = 0;
     memcpy(&returned, st, sizeof returned);
     memcpy(&mode, (const char *)st + 28, sizeof mode);
-    const uint32_t statx_type = 0x1;
+    memcpy(&changed_seconds, (const char *)st + 96, sizeof changed_seconds);
+    memcpy(&changed_nanoseconds, (const char *)st + 104, sizeof changed_nanoseconds);
+    const uint32_t statx_type = 0x1, statx_ctime = 0x80;
+    const long long changed_ns = (returned & statx_ctime) != 0
+        ? (long long)changed_seconds * 1000000000LL + changed_nanoseconds : 0;
     how = (returned & statx_type) != 0
-              ? stat_how(dirfd, path, mode, flags & AT_SYMLINK_NOFOLLOW)
+              ? stat_how(dirfd, path, mode, changed_ns, flags & AT_SYMLINK_NOFOLLOW)
               : found_how(dirfd, path);
   }
   emit_at_result(&at, path, r != 0, saved, how);
@@ -1563,7 +2031,7 @@ int __xstat(int ver, const char *path, struct stat *st) {
   __typeof__(&__xstat) real = NEXT(__xstat);
   int r = real != NULL ? real(ver, path, st) : next_stat(path, st);
   int saved = errno;
-  emit_open_result(path, r != 0, saved, r == 0 ? stat_how(AT_FDCWD, path, st->st_mode, 0) : 0);
+  emit_open_result(path, r != 0, saved, r == 0 ? STAT_HOW(AT_FDCWD, path, st, 0) : 0);
   errno = saved;
   return r;
 }
@@ -1572,7 +2040,7 @@ int __xstat64(int ver, const char *path, struct stat64 *st) {
   __typeof__(&__xstat64) real = NEXT(__xstat64);
   int r = real != NULL ? real(ver, path, st) : next_stat64(path, st);
   int saved = errno;
-  emit_open_result(path, r != 0, saved, r == 0 ? stat_how(AT_FDCWD, path, st->st_mode, 0) : 0);
+  emit_open_result(path, r != 0, saved, r == 0 ? STAT_HOW(AT_FDCWD, path, st, 0) : 0);
   errno = saved;
   return r;
 }
@@ -1581,7 +2049,7 @@ int __lxstat(int ver, const char *path, struct stat *st) {
   __typeof__(&__lxstat) real = NEXT(__lxstat);
   int r = real != NULL ? real(ver, path, st) : next_lstat(path, st);
   int saved = errno;
-  emit_open_result(path, r != 0, saved, r == 0 ? stat_how(AT_FDCWD, path, st->st_mode, 1) : 0);
+  emit_open_result(path, r != 0, saved, r == 0 ? STAT_HOW(AT_FDCWD, path, st, 1) : 0);
   errno = saved;
   return r;
 }
@@ -1590,7 +2058,7 @@ int __lxstat64(int ver, const char *path, struct stat64 *st) {
   __typeof__(&__lxstat64) real = NEXT(__lxstat64);
   int r = real != NULL ? real(ver, path, st) : next_lstat64(path, st);
   int saved = errno;
-  emit_open_result(path, r != 0, saved, r == 0 ? stat_how(AT_FDCWD, path, st->st_mode, 1) : 0);
+  emit_open_result(path, r != 0, saved, r == 0 ? STAT_HOW(AT_FDCWD, path, st, 1) : 0);
   errno = saved;
   return r;
 }
@@ -1604,7 +2072,7 @@ int __fxstatat(int ver, int dirfd, const char *path, struct stat *st, int flags)
   int r = real(ver, dirfd, path, st, flags);
   int saved = errno;
   emit_at_result(&at, path, r != 0, saved,
-                 r == 0 ? stat_how(dirfd, path, st->st_mode, flags & AT_SYMLINK_NOFOLLOW) : 0);
+                 r == 0 ? STAT_HOW(dirfd, path, st, flags & AT_SYMLINK_NOFOLLOW) : 0);
   errno = saved;
   return r;
 }
@@ -1618,7 +2086,7 @@ int __fxstatat64(int ver, int dirfd, const char *path, struct stat64 *st, int fl
   int r = real(ver, dirfd, path, st, flags);
   int saved = errno;
   emit_at_result(&at, path, r != 0, saved,
-                 r == 0 ? stat_how(dirfd, path, st->st_mode, flags & AT_SYMLINK_NOFOLLOW) : 0);
+                 r == 0 ? STAT_HOW(dirfd, path, st, flags & AT_SYMLINK_NOFOLLOW) : 0);
   errno = saved;
   return r;
 }
@@ -1645,7 +2113,7 @@ DIR *fdopendir(int fd) {
     } else {
       if (used > 1) --used;  /* the separator dirfd_prefix adds, unless this is "/" */
       dir[used] = '\0';
-      emit('D', dir);
+      emit(extended_records ? 'E' : 'D', dir);
     }
   }
   errno = saved;
@@ -1697,7 +2165,8 @@ int chroot(const char *path) {
    only from 2.43, so it is forward-declared and read in the kernel's layout:
    the u64 open flags, the mode, then the u64 resolve flags. Any RESOLVE_ flag
    resolves the path in a way no record states -- RESOLVE_IN_ROOT inside the
-   directory, as a sysroot -- so the trace says it saw one. */
+   directory, as a sysroot -- so the trace says so with a Q, which no reader
+   filters by the path it names: /sys in a sysroot is the sysroot's file. */
 struct open_how;
 int openat2(int dirfd, const char *path, const struct open_how *how, size_t size);
 int openat2(int dirfd, const char *path, const struct open_how *how, size_t size) {
@@ -1714,11 +2183,10 @@ int openat2(int dirfd, const char *path, const struct open_how *how, size_t size
   }
   struct at_path at;
   at_path_begin(&at, dirfd, path);
-  const int created = creates_new(dirfd, path, (int)flags);
   int r = real(dirfd, path, how, size);
   int saved = errno;
-  int access = opened_how(r, (int)flags, created);
-  if (resolve != 0) access |= VCACHE_ACCESS_UNSUPPORTED;
+  int access = opened_how(r, (int)flags, r >= 0 && creation_proven((int)flags));
+  if (resolve != 0) access |= VCACHE_ACCESS_UNRESOLVABLE;
   emit_at_result(&at, path, r < 0, saved, access);
   errno = saved;
   return r;

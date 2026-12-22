@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "core/link_trace.h"
 
+#include <dirent.h>
 #include <fcntl.h>
 #include <signal.h>
 #include <sys/stat.h>
@@ -14,9 +15,12 @@
 #include <cstdlib>
 #include <cerrno>
 #include <cstring>
+#include <ctime>
+#include <iterator>
 #include <optional>
 
 #include "core/cxx_manifest.h"
+#include "hash/hasher.h"
 #include "trace/format.h"
 #include "util/fs.h"
 #include "util/log.h"
@@ -34,13 +38,18 @@ bool AppendTraceRecord(std::string_view line, TraceRecords* out) {
   std::string path(line.substr(2));
   switch (line[0]) {
     case 'R': out->reads.push_back(std::move(path)); break;
+    case 'N': out->fresh_reads.push_back(std::move(path)); break;
     case 'M': out->absent.push_back(std::move(path)); break;
     case 'P': out->tools.push_back(std::move(path)); break;
+    case 'H': out->handshakes.push_back(std::move(path)); break;
     case 'L': out->loaded.push_back(std::move(path)); break;
+    case 'S': out->search_absent.push_back(std::move(path)); break;
     case 'W': out->written.push_back(std::move(path)); break;
     case 'C': out->created.push_back(std::move(path)); break;
     case 'D': out->dirs.push_back(std::move(path)); break;
+    case 'E': out->listed.push_back(std::move(path)); break;
     case 'U': out->unsupported.push_back(std::move(path)); break;
+    case 'Q': out->unresolvable.push_back(std::move(path)); break;
     default: return false;
   }
   return true;
@@ -348,6 +357,82 @@ std::string UntraceableAccess(const std::vector<std::string>& unsupported) {
   return "";
 }
 
+std::vector<std::string> SelectListings(const std::vector<std::string>& listed,
+                                        std::string* untraceable) {
+  std::vector<std::string> selected;
+  for (const std::string& raw : listed) {
+    const std::string path = WithoutDotSegments(raw);
+    if (IsIgnoredPath(path) || IsIgnoredPath(util::AbsoluteLexical(path))) {
+      if (HasParentComponent(path) && untraceable->empty()) {
+        *untraceable = path + " is ignored state only through \"..\"";
+      }
+      continue;
+    }
+    selected.push_back(path);
+  }
+  std::sort(selected.begin(), selected.end());
+  selected.erase(std::unique(selected.begin(), selected.end()), selected.end());
+  return selected;
+}
+
+std::optional<std::string> ListingDigest(const std::string& dir) {
+  DIR* handle = ::opendir(dir.c_str());
+  if (handle == nullptr) return std::nullopt;
+  std::vector<std::string> names;
+  while (const dirent* entry = ::readdir(handle)) {
+    const std::string_view name = entry->d_name;
+    if (name != "." && name != "..") names.emplace_back(name);
+  }
+  ::closedir(handle);
+  std::sort(names.begin(), names.end());
+  std::string joined;
+  for (const std::string& name : names) {
+    joined += name;
+    joined.push_back('\0');
+  }
+  return hash::HashString(joined);
+}
+
+std::vector<std::string> VanishablePaths(const TraceRecords& records) {
+  const auto spelled = [](const std::vector<std::string>& from) {
+    std::vector<std::string> out;
+    out.reserve(from.size());
+    for (const std::string& path : from) out.push_back(WithoutDotSegments(path));
+    std::sort(out.begin(), out.end());
+    out.erase(std::unique(out.begin(), out.end()), out.end());
+    return out;
+  };
+  const std::vector<std::string> created = spelled(records.created);
+  const std::vector<std::string> read_before = spelled(records.reads);
+  std::vector<std::string> vanishable;
+  std::set_difference(created.begin(), created.end(), read_before.begin(), read_before.end(),
+                      std::back_inserter(vanishable));
+  return vanishable;
+}
+
+std::string TraceProtocolGap(const TraceRecords& records) {
+  if (!records.unresolvable.empty()) {
+    return records.unresolvable.front() + " was resolved in a way the tracer cannot record";
+  }
+  std::vector<std::string> announced = records.tools, shook = records.handshakes;
+  std::sort(announced.begin(), announced.end());
+  std::sort(shook.begin(), shook.end());
+  if (announced != shook) {
+    std::vector<std::string> without;
+    std::set_difference(announced.begin(), announced.end(), shook.begin(), shook.end(),
+                        std::back_inserter(without));
+    return (without.empty() ? std::string("a process") : without.front()) +
+           " ran without the tracer's handshake";
+  }
+  return "";
+}
+
+std::string TraceStartNow() {
+  struct timespec now {};
+  ::clock_gettime(CLOCK_REALTIME_COARSE, &now);
+  return std::to_string(static_cast<int64_t>(now.tv_sec) * 1'000'000'000 + now.tv_nsec);
+}
+
 bool ParseTraceLog(const std::string& log_path,
                    const std::vector<std::string>& outputs,
                    const std::string& cwd, LinkTrace* out) {
@@ -376,13 +461,16 @@ bool ParseTraceLog(const std::string& log_path,
   // of alias's target, and reducing it to "/p/libX.a" would check a path the
   // link never read. Only "." and doubled separators go, which never change
   // what a path names; a probe keeps a trailing "/" or "/.".
-  std::vector<std::string> reads, absent, tools, created, dirs;
+  std::vector<std::string> reads, absent, tools, dirs;
   std::string untraceable;
+  enum class Spelling { kFile, kProbe, kDirectory };
   const auto keep = [&](const std::vector<std::string>& from, std::vector<std::string>* to,
-                        bool probe) {
+                        Spelling spelling) {
     for (const std::string& raw : from) {
-      if (!probe && util::EndsWith(raw, "/.")) continue;  // a directory naming itself
-      const std::string path = probe ? ProbeSpelling(raw) : WithoutDotSegments(raw);
+      // A file read through a directory naming itself is a directory.
+      if (spelling == Spelling::kFile && util::EndsWith(raw, "/.")) continue;
+      const std::string path =
+          spelling == Spelling::kProbe ? ProbeSpelling(raw) : WithoutDotSegments(raw);
       const std::string plain = WithoutDotSegments(raw);
       if (HasParentComponent(plain) &&
           (IsIgnoredPath(plain) || IsIgnoredPath(util::AbsoluteLexical(plain)))) {
@@ -398,16 +486,19 @@ bool ParseTraceLog(const std::string& log_path,
       to->push_back(path);
     }
   };
-  keep(records.reads, &reads, false);
-  keep(records.loaded, &reads, false);
-  keep(records.written, &reads, false);
-  keep(records.created, &created, false);
-  keep(records.dirs, &dirs, false);
-  keep(records.absent, &absent, true);
-  keep(records.tools, &tools, false);
+  keep(records.reads, &reads, Spelling::kFile);
+  keep(records.fresh_reads, &reads, Spelling::kFile);
+  keep(records.loaded, &reads, Spelling::kFile);
+  keep(records.written, &reads, Spelling::kFile);
+  keep(records.dirs, &dirs, Spelling::kDirectory);
+  keep(records.absent, &absent, Spelling::kProbe);
+  keep(records.search_absent, &absent, Spelling::kProbe);
+  keep(records.tools, &tools, Spelling::kFile);
+  std::vector<std::string> listed = SelectListings(records.listed, &untraceable);
   if (const std::string access = UntraceableAccess(records.unsupported); !access.empty()) {
     untraceable = access;
   }
+  if (const std::string gap = TraceProtocolGap(records); !gap.empty()) untraceable = gap;
 
   const auto sort_unique = [](std::vector<std::string>* v) {
     std::sort(v->begin(), v->end());
@@ -416,7 +507,6 @@ bool ParseTraceLog(const std::string& log_path,
   sort_unique(&reads);
   sort_unique(&absent);
   sort_unique(&tools);
-  sort_unique(&created);
   sort_unique(&dirs);
 
   // A path that was both probed-absent and later found is not an absence: the
@@ -432,7 +522,9 @@ bool ParseTraceLog(const std::string& log_path,
   out->inputs = std::move(reads);
   out->absent = std::move(only_absent);
   out->tools = std::move(tools);
-  out->created = std::move(created);
+  out->dirs = std::move(dirs);
+  out->listed = std::move(listed);
+  out->vanishable = VanishablePaths(records);
   out->untraceable = std::move(untraceable);
   return true;
 }

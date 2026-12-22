@@ -102,6 +102,10 @@ int RunPassthrough(const std::vector<std::string>& argv);
 // Environment lookup treating an empty value as unset.
 std::string EnvOr(const char* name, const std::string& fallback);
 
+// A keyed environment variable's value: "unset", or "=" and the value, as set
+// to empty is not unset.
+std::string KeyedEnvValue(const std::string& name);
+
 // `count` is false when this failure was already counted for the same store,
 // so a re-read and the put that follows it do not each add a media error.
 bool ReportCacheMediaErrors(const std::vector<std::string>& errors,

@@ -191,6 +191,10 @@ void TestLinkArgs() {
   Check(xlinker_map.extra_outputs.size() == 1 &&
             xlinker_map.extra_outputs[0] == "out.map",
         "-Xlinker -Map captures its forwarded output");
+  auto roles = args::ParseLink({"ld", "a.o", "-o", "app", "-Map", "listing",
+                                "--dependency-file=app.d"});
+  CheckEq(util::Join(roles.extra_output_roles, " "), "map dependency-file",
+          "each extra output keeps its role");
   auto xlinker_uuid = args::ParseLink(
       {"gcc", "a.o", "-Xlinker", "--build-id=uuid", "-o", "app"});
   Check(xlinker_uuid.is_link && xlinker_uuid.uncacheable.has_value(),
@@ -260,6 +264,7 @@ void TestLinkTraceClassification() {
   Check(util::MakeDirs(dir), "trace test dir");
   const std::string log = dir + "/trace";
   util::WriteFileAtomic(log,
+                        "H\t/usr/bin/ld\n"
                         "P\t/usr/bin/ld\n"
                         "R\t/home/u/proj/a.o\n"
                         "M\t/opt/lib/libfoo.so\n"
@@ -278,7 +283,7 @@ void TestLinkTraceClassification() {
 
   // A path both probed-absent and later read is an input, not an absence;
   // keeping it in both sets would make the entry permanently unhittable.
-  util::WriteFileAtomic(log, "P\t/usr/bin/ld\nM\t/a/b.so\nR\t/a/b.so\n");
+  util::WriteFileAtomic(log, "H\t/usr/bin/ld\nP\t/usr/bin/ld\nM\t/a/b.so\nR\t/a/b.so\n");
   core::LinkTrace second;
   Check(core::ParseTraceLog(log, {}, "/", &second), "second trace parses");
   Check(second.absent.empty(), "a path later found is not left in the absent set");
@@ -288,33 +293,60 @@ void TestLinkTraceClassification() {
   // that is an output only once ".." is resolved may be another file, as is
   // one that is ignored state only by its spelling. Either makes the trace
   // untraceable, as does a U record. A probe keeps a trailing / or /., and a
-  // path found to be a directory is not absent. C records are kept apart.
+  // path found to be a directory is not absent but must stay a directory. A
+  // file created and read only once changed since the run began may be gone
+  // afterwards; one also read before (an R) may not. A search candidate the
+  // loader passed over is absent like a probe.
   util::WriteFileAtomic(log,
-                        "P\t/usr/bin/ld\nR\t/home/u/proj/./app\nM\t/home/u/proj/lib/\n"
-                        "M\t/home/u/proj/gen/.\nM\t/home/u/proj/made\nD\t/home/u/proj/made\n"
-                        "C\t/tmp/cc1.o\nR\t/tmp/cc1.o\nW\t/tmp/cc1.o\n");
+                        "H\t/usr/bin/ld\nP\t/usr/bin/ld\nR\t/home/u/proj/./app\n"
+                        "M\t/home/u/proj/lib/\nM\t/home/u/proj/gen/.\nM\t/home/u/proj/made\n"
+                        "D\t/home/u/proj/made\nD\t/home/u/proj/sub/.\nS\t/opt/early/libz.so.1\n"
+                        "C\t/tmp/cc1.o\nN\t/tmp/cc1.o\nW\t/tmp/cc1.o\n"
+                        "C\t/tmp/aside\nR\t/tmp/aside\n");
   core::LinkTrace spelled;
   Check(core::ParseTraceLog(log, {"app"}, "/home/u/proj", &spelled), "a spelled trace parses");
   Check(spelled.untraceable.empty(), "an output by its own spelling is left out");
-  CheckEq(util::Join(spelled.absent, " "), "/home/u/proj/gen/. /home/u/proj/lib/",
+  CheckEq(util::Join(spelled.absent, " "),
+          "/home/u/proj/gen/. /home/u/proj/lib/ /opt/early/libz.so.1",
           "a probe keeps what asks for a directory; one later found a directory is not absent");
-  CheckEq(util::Join(spelled.created, " "), "/tmp/cc1.o", "a created file is kept apart");
-  CheckEq(util::Join(spelled.inputs, " "), "/tmp/cc1.o", "and is still an input");
+  CheckEq(util::Join(spelled.dirs, " "), "/home/u/proj/made /home/u/proj/sub",
+          "a directory found is kept, without a trailing /.");
+  CheckEq(util::Join(spelled.vanishable, " "), "/tmp/cc1.o",
+          "a created file read only as changed in the run may vanish; one read before may not");
+  CheckEq(util::Join(spelled.inputs, " "), "/tmp/aside /tmp/cc1.o", "both are still inputs");
   for (const std::string& record : {std::string("R\t/home/u/proj/alias/../app\n"),
                                     std::string("R\t/sys/../sdk/libx.a\n"),
                                     std::string("M\t/home/u/../../proc/x\n"),
-                                    std::string("U\t/home/u/proj/libx.a\n")}) {
-    util::WriteFileAtomic(log, "P\t/usr/bin/ld\n" + record);
+                                    std::string("U\t/home/u/proj/libx.a\n"),
+                                    std::string("E\t/sys/../plugins\n"),
+                                    std::string("Q\t/sys/settings\n"),
+                                    std::string("P\t/usr/bin/old-tracer-child\n")}) {
+    util::WriteFileAtomic(log, "H\t/usr/bin/ld\nP\t/usr/bin/ld\n" + record);
     core::LinkTrace refused;
     Check(core::ParseTraceLog(log, {"app"}, "/home/u/proj", &refused) &&
               !refused.untraceable.empty(),
           "the trace is untraceable for " + record.substr(0, record.size() - 1));
   }
+  util::WriteFileAtomic(log, "H\t/usr/bin/ld\nP\t/usr/bin/ld\nE\t/proc/self/fd\n"
+                        "E\t/home/u/proj/./plugins\n");
+  core::LinkTrace listed;
+  Check(core::ParseTraceLog(log, {}, "/", &listed) && listed.untraceable.empty(),
+        "a listing is not untraceable");
+  CheckEq(util::Join(listed.listed, " "), "/home/u/proj/plugins",
+          "and is kept to be checked, unless it lists process state");
+  util::MakeDirs(dir + "/listing");
+  util::WriteFileAtomic(dir + "/listing/b", "");
+  const std::optional<std::string> names = core::ListingDigest(dir + "/listing");
+  Check(names.has_value() && names == core::ListingDigest(dir + "/listing"),
+        "a listing's digest is stable");
+  util::WriteFileAtomic(dir + "/listing/a", "");
+  Check(core::ListingDigest(dir + "/listing") != names, "and changes with a name added");
+  Check(!core::ListingDigest(dir + "/no-such").has_value(), "a missing directory has none");
 
   // Loaded objects and files written only are their own kinds in the log, and
   // the link cache keeps both as inputs, as it did before they were told apart.
-  util::WriteFileAtomic(log,
-                        "P\t/usr/bin/ld\nL\t/usr/lib64/libbfd.so\nW\t/home/u/proj/map.txt\n");
+  util::WriteFileAtomic(log, "H\t/usr/bin/ld\nP\t/usr/bin/ld\nL\t/usr/lib64/libbfd.so\n"
+                        "W\t/home/u/proj/map.txt\n");
   core::TraceRecords records;
   Check(core::ReadTraceRecords(log, &records), "the kinds parse");
   Check(records.loaded.size() == 1 && records.loaded[0] == "/usr/lib64/libbfd.so" &&
@@ -498,7 +530,7 @@ void TestMappedTraceRecords() {
   changed_word(cursor + 8, 1, "nonzero unused tail");
   changed_word(second_record, 0, "later chunk lost record");
   std::string torn = complete;
-  torn[first_record + 4] = 'Q';
+  torn[first_record + 4] = 'Z';
   refuses(torn, "unknown record kind");
   torn = complete;
   torn[first_record + 6] = 'x';
@@ -1285,6 +1317,37 @@ void TestManifestPause() {
   Check(elapsed_ms >= 400 && elapsed_ms < 2000,
         "a fifo with no writer returns at the test bound (took " + std::to_string(elapsed_ms) +
             "ms)");
+}
+
+void TestFindInPath() {
+  Section("util::FindInPath");
+
+  auto dir = util::MakeTempDir("vcache-findinpath-");
+  Check(dir.has_value(), "find-in-path scratch exists");
+  if (!dir) return;
+  struct Guard {
+    std::string path;
+    std::string cwd = util::CurrentDir();
+    std::optional<std::string> path_env =
+        std::getenv("PATH") ? std::optional<std::string>(std::getenv("PATH")) : std::nullopt;
+    ~Guard() {
+      if (::chdir(cwd.c_str()) != 0) {}
+      if (path_env) ::setenv("PATH", path_env->c_str(), 1);
+      util::RemoveRecursive(path);
+    }
+  } guard{*dir};
+  // execvp's search: an empty entry is the working directory, and a
+  // directory is no candidate, searchable as it is.
+  util::MakeDirs(*dir + "/early/tool");
+  util::MakeDirs(*dir + "/here");
+  util::WriteFileAtomic(*dir + "/here/tool", "#!/bin/sh\n");
+  ::chmod((*dir + "/here/tool").c_str(), 0755);
+  Check(::chdir((*dir + "/here").c_str()) == 0, "into the working directory");
+  ::setenv("PATH", (*dir + "/early::/nonexistent").c_str(), 1);
+  CheckEq(util::FindInPath("tool", "").value_or("<none>"), "./tool",
+          "an empty PATH entry is the working directory, and a directory is passed over");
+  ::setenv("PATH", (*dir + "/early").c_str(), 1);
+  Check(!util::FindInPath("tool", "").has_value(), "a directory alone is not found");
 }
 
 void TestScratchDirs() {
@@ -6122,26 +6185,41 @@ void TestLinkVerifyOutputs() {
   storage::Blob blob;
   blob.files = {{binary, *hash::HashFile(binary), false},
                 {map, *hash::HashFile(map), false}};
-  Check(core::LinkOutputSetMatches(blob, {map, binary}),
-        "link output sets match independently of ordering");
+  ::chmod(binary.c_str(), 0640);
+  ::chmod(map.c_str(), 0604);
+  const std::vector<mode_t> modes = {0640, 0604};
+  Check(core::LinkOutputSetMatches(blob, {binary, map}),
+        "link outputs match in their order, the -o output first");
+  Check(!core::LinkOutputSetMatches(blob, {map, binary}),
+        "and not with their roles swapped");
   Check(!core::LinkOutputSetMatches(blob, {binary}),
         "a cached extra output cannot be ignored during verification");
   Check(!core::LinkOutputSetMatches(blob, {binary, map, map}),
         "duplicate requested link outputs cannot pass set validation");
   Check(!core::LinkOutputSetMatches(blob, {binary, cache.path() + "/other.map"}),
         "a differently named link output cannot pass set validation");
-  Check(core::LinkOutputsMatch(blob.files) == std::optional<bool>(true),
-        "matching link bytes and executable metadata verify");
+  Check(core::LinkOutputsMatch(blob.files, modes) == std::optional<bool>(true),
+        "matching link bytes and modes verify");
   util::WriteFileAtomic(map, "changed map bytes");
-  Check(core::LinkOutputsMatch(blob.files) == std::optional<bool>(false),
+  ::chmod(map.c_str(), 0604);
+  Check(core::LinkOutputsMatch(blob.files, modes) == std::optional<bool>(false),
         "a map-only byte difference makes link verification mismatch");
   util::WriteFileAtomic(map, "map bytes");
+  ::chmod(map.c_str(), 0604);
   ::chmod(binary.c_str(), 0700);
-  Check(core::LinkOutputsMatch(blob.files) == std::optional<bool>(false),
-        "executable metadata alone makes link verification mismatch");
+  Check(core::LinkOutputsMatch(blob.files, modes) == std::optional<bool>(false),
+        "a mode alone makes link verification mismatch");
   util::RemoveFile(map);
-  Check(!core::LinkOutputsMatch(blob.files).has_value(),
+  Check(!core::LinkOutputsMatch(blob.files, modes).has_value(),
         "an unreadable expected output makes verification indeterminate");
+  storage::Blob with_modes;
+  with_modes.files = blob.files;
+  with_modes.meta = "max_rss_kb: 1\noutput_modes: 677 644\n";
+  Check(core::LinkOutputModes(with_modes) == std::optional(std::vector<mode_t>{0677, 0644}),
+        "an entry's output modes are read back in order");
+  with_modes.meta = "output_modes: 677\n";
+  Check(!core::LinkOutputModes(with_modes).has_value(),
+        "and one that does not give a mode for every output is not used");
 #endif
 }
 
@@ -7649,8 +7727,9 @@ void TestCxxManifestTrace() {
   core::TraceRecords records;
   records.tools = {"/usr/bin/g++"};
   records.loaded = {"/opt/lib/libmpc.so.3"};
+  records.handshakes = {"/usr/bin/g++"};
   records.written = {"/home/u/proj/./log.txt"};
-  records.created = {"/home/u/proj/./made.txt"};
+  records.created = {"/home/u/proj/./made.txt", "/home/u/proj/inc/x.h"};
   records.reads = {"/home/u/proj/./inc/a.h", "/home/u/proj/inc/a.h", "/usr/libexec/gcc/x/cc1",
                    "/home/u/proj/tmp.s", "/home/u/proj/second/h.h", "/home/u/proj/inc/x.h"};
   records.absent = {"/home/u/proj/first/h.h", "/home/u/proj/./first//h.h.gch",
@@ -7667,8 +7746,8 @@ void TestCxxManifestTrace() {
           "/home/u/proj/first/h.h.gch /home/u/proj/tools/cfg.h",
           "absent paths lose the noise, what was later read as spelled, and the driver's "
           "search for its tools along PATH; a header probed in a PATH directory stays");
-  CheckEq(util::Join(selected.created, " "), "/home/u/proj/made.txt",
-          "files created are kept apart");
+  CheckEq(util::Join(selected.vanishable, " "), "/home/u/proj/made.txt",
+          "files created are kept apart, unless read before they were made");
   Check(selected.untraceable.empty(), "and the trace can be trusted");
 
   // Noise and outputs are told by spelling; a path that is either only once
@@ -7688,6 +7767,39 @@ void TestCxxManifestTrace() {
   Check(!untraceable({"/sys/../sdk/x.h"}, {}).empty() &&
             !untraceable({}, {"/home/u/../../proc/x.h"}).empty(),
         "and so does a path that is ignored state only by its spelling or through ..");
+  // The other side too: an output spelled through ".." is not the file a
+  // plain spelling names, and neither is a compiler directory.
+  core::CxxTraceFilter alias_output = filter;
+  alias_output.outputs = {"/home/u/proj/alias/../out.dwo"};
+  core::TraceRecords plain_read;
+  plain_read.reads = {"/home/u/proj/out.dwo"};
+  Check(!core::SelectCxxTraceInputs(plain_read, alias_output).untraceable.empty(),
+        "a read the output names only through .. makes the trace untraceable");
+  core::CxxTraceFilter alias_dirs = filter;
+  alias_dirs.compiler_dirs = {"/opt/cc/bin/../lib/gcc"};
+  plain_read.reads = {"/opt/cc/lib/gcc/x/16/specs"};
+  Check(!core::SelectCxxTraceInputs(plain_read, alias_dirs).untraceable.empty(),
+        "as does one in a compiler directory named through ..");
+  core::TraceRecords listing;
+  listing.listed = {"/home/u/proj/./inc", "/proc/self/fd"};
+  const core::CxxTraceInputs listed_inputs = core::SelectCxxTraceInputs(listing, filter);
+  Check(listed_inputs.untraceable.empty() &&
+            util::Join(listed_inputs.listed, " ") == "/home/u/proj/inc",
+        "a directory listed is kept to be checked, unless it is process state");
+  core::TraceRecords unshaken;
+  unshaken.tools = {"/usr/bin/g++", "/usr/libexec/gcc/x/16/cc1plus"};
+  unshaken.handshakes = {"/usr/bin/g++"};
+  Check(!core::SelectCxxTraceInputs(unshaken, filter).untraceable.empty(),
+        "as does a process without the tracer's handshake");
+  core::TraceRecords resolved;
+  resolved.unresolvable = {"/proc/x"};
+  Check(!core::SelectCxxTraceInputs(resolved, filter).untraceable.empty(),
+        "and a Q record, whatever it names");
+  core::TraceRecords found_dirs;
+  found_dirs.dirs = {"/home/u/proj/inc/vector", "/home/u/proj/inc/.", "/usr/include"};
+  CheckEq(util::Join(core::SelectCxxTraceInputs(found_dirs, filter).dirs, " "),
+          "/home/u/proj/inc/vector",
+          "a directory found where a header was looked for is kept; include directories not");
   core::TraceRecords refused;
   refused.unsupported = {"/home/u/proj/secret.h"};
   Check(!core::SelectCxxTraceInputs(refused, filter).untraceable.empty(),
@@ -7765,7 +7877,7 @@ void TestCxxManifestTrace() {
     core::CxxTraceInputs trace;
     trace.reads = std::move(reads);
     trace.absent = std::move(absent);
-    trace.created = std::move(written);
+    trace.vanishable = std::move(written);
     core::AddCxxTraceInputs(trace, with_roots, dir + "/proj", started_ns, memo_dir, &recorded);
     return recorded;
   };
@@ -7811,6 +7923,14 @@ void TestCxxManifestTrace() {
   Check(add({dir + "/proj/ccAbCdEf.s"}, {}, {dir + "/proj/ccAbCdEf.s"}, later_ns, roots)
             .declined.empty(),
         "an intermediate the compile created and read and then removed declines nothing");
+  if (::geteuid() != 0) {
+    util::MakeDirs(dir + "/proj/locked");
+    ::chmod((dir + "/proj/locked").c_str(), 0);
+    Check(!add({dir + "/proj/locked/cc1.s"}, {}, {dir + "/proj/locked/cc1.s"}, later_ns, roots)
+               .declined.empty(),
+          "a vanishable path whose stat fails other than as absent declines");
+    ::chmod((dir + "/proj/locked").c_str(), 0755);
+  }
   Check(!add({dir + "/proj/opt.h"}, {}, {}, 0, roots).declined.empty(),
         "a file changed after the compile started declines the state");
   Check(!add({"/dev/zero"}, {}, {}, later_ns, roots).declined.empty(),
@@ -9150,6 +9270,7 @@ int main(int argc, char** argv) {
   // After the rusage check. ReadFile's 64 MiB fixture stays in the allocator,
   // and a forked child is charged that high-water mark until exec replaces it.
   TestScratchDirs();
+  TestFindInPath();
   TestReadFile();
   TestCost();
   TestMemoryEstimates();

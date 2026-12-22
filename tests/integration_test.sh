@@ -5784,8 +5784,8 @@ if gcc "$WORK/tracer-stat/kinds.c" -o "$WORK/tracer-stat/kinds" -ldl 2>/dev/null
     check "and its directory is a D record" "$(kinds dir)" "000100"
   fi
   if grep -q $'\t/inside$' "$WORK/tracer-stat/kinds.trace"; then
-    check "openat2 resolving in a root is a U record" \
-      "$(grep -cxF $'U\t/inside' "$WORK/tracer-stat/kinds.trace")" "1"
+    check "openat2 resolving in a root is a Q record" \
+      "$(grep -cxF $'Q\t/inside' "$WORK/tracer-stat/kinds.trace")" "1"
   fi
   chmod 0 "$WORK/tracer-stat/dir/locked"
   for f in made-excl made-new made-x from-tmpfile; do rm -f "$WORK/tracer-stat/dir/$f"; done
@@ -6606,9 +6606,8 @@ check "a hit under umask 0011 restores the modes the linker made" \
 
 # GNU ld makes an executable 0777 masked by the umask: under umask 0100 that
 # is 0677, which has execute bits, if not the owner's. A driver wrapper links
-# under that umask (vcache's own store needs the owner's search bit); the
-# entry keeps the output as an executable, and a hit restores it as one, with
-# the mode the link would give it under vcache's umask.
+# under that umask (vcache's own store needs the owner's search bit); a hit
+# under the same wrapper restores the mode the link made, 0677 too.
 mkdir -p "$WORK/link-umask/bin"
 make_link_project "$WORK/link-umask" 7
 cat > "$WORK/link-umask/bin/gcc" <<'UMASKEOF'
@@ -6625,9 +6624,8 @@ reset_cache
 link_umask
 umask_linked=$(stat -c %a "$WORK/link-umask/app")
 link_umask
-check "an executable the linker made 0677 is restored as an executable" \
-  "$(hits) $umask_linked $(stat -c %a "$WORK/link-umask/app")" \
-  "1 677 $(printf '%o' $(( 0777 & ~$(umask) )))"
+check "an executable the linker made 0677 is restored with that mode" \
+  "$(hits) $umask_linked $(stat -c %a "$WORK/link-umask/app")" "1 677 677"
 
 # A placement that fails part way puts the caller's files back: the real link
 # that follows can fail too, and must not leave the new binary beside an old
@@ -6805,6 +6803,317 @@ chmod 0644 "$WORK/link-exec/cc-x"
 check "nor is a driver that lost its execute permission" "$(link_exec || echo failed)" "failed"
 chmod 0755 "$WORK/link-exec/cc-x"
 
+# What a link copies into its output is keyed as written. GNU ld writes
+# LD_RUN_PATH into the output when no -rpath is given, and -rpath as given: two
+# mapped checkouts that each name their own lib directory must not share a
+# hit, and a warm output in the second has the runpath a fresh link gives it.
+runpath_of() { readelf -d "$1" 2>/dev/null | grep -E 'RUNPATH|RPATH' | sed 's/.*\[\(.*\)\]/\1/'; }
+for d in rp-a rp-bb; do
+  make_link_project "$WORK/$d" 7
+  mkdir -p "$WORK/$d/lib"
+done
+link_rp() {  # $1 checkout, $2 output, then extra arguments; prints hits and the output's runpath
+  local d=$1 out=$2
+  shift 2
+  ( cd "$WORK/$d" && rm -f "$out" && "$VCACHE" --zero-stats >/dev/null && \
+      "$VCACHE" --vcache-root="$PWD=proj" gcc -fuse-ld=bfd helper.o main.o -o "$out" "$@" && \
+      printf '%s %s\n' "$(hits)" "$(runpath_of "$out")" ) 2>/dev/null
+}
+reset_cache
+LD_RUN_PATH="$WORK/rp-a/lib" link_rp rp-a app >/dev/null
+check "a link under another checkout's LD_RUN_PATH is not served its runpath" \
+  "$(LD_RUN_PATH="$WORK/rp-bb/lib" link_rp rp-bb app)" "0 $WORK/rp-bb/lib"
+check "and the warm output in that checkout has the runpath of a fresh link there" \
+  "$(LD_RUN_PATH="$WORK/rp-bb/lib" link_rp rp-bb app)" "1 $WORK/rp-bb/lib"
+reset_cache
+link_rp rp-a app-r "-Wl,-rpath,$WORK/rp-a/lib" >/dev/null
+check "nor is a link whose -rpath names its own checkout" \
+  "$(link_rp rp-bb app-r "-Wl,-rpath,$WORK/rp-bb/lib")" "0 $WORK/rp-bb/lib"
+
+# Each output is keyed with its role: `-o app -Map listing` and
+# `-o listing -Map app` name the same files, and a hit of the first for the
+# second would put the map where the binary was asked for.
+mkdir -p "$WORK/link-roles"
+printf 'void _start(void) { for (;;) {} }\n' > "$WORK/link-roles/start.c"
+( cd "$WORK/link-roles" && gcc -O1 -fno-pic -c start.c -o start.o ) 2>/dev/null
+link_roles() {  # $1 the -o name, $2 the map name; prints hits and what the -o file is
+  ( cd "$WORK/link-roles" && rm -f app listing && "$VCACHE" --zero-stats >/dev/null && \
+      "$VCACHE" ld start.o -o "$1" -Map "$2" && \
+      printf '%s %s\n' "$(hits)" "$(head -c 4 "$1" | tr -cd 'A-Z')" ) 2>/dev/null
+}
+reset_cache
+link_roles app listing >/dev/null
+check "a link with its output and map names swapped is not served the other's files" \
+  "$(link_roles listing app)" "0 ELF"
+
+# An environment variable set to empty is not one that is unset: GNU ld fails
+# on an empty LDEMULATION and links without it (gcc's driver names the
+# emulation itself, so ld is run directly).
+reset_cache
+( cd "$WORK/link-roles" && rm -f emu && env -u LDEMULATION "$VCACHE" ld start.o -o emu ) \
+  2>/dev/null
+check "a link under an empty LDEMULATION is not served the unset one's output" \
+  "$( ( cd "$WORK/link-roles" && rm -f emu && LDEMULATION= "$VCACHE" ld start.o -o emu ) \
+      >/dev/null 2>&1 || echo failed)" "failed"
+
+# The loader's search is part of what a link ran: a tool that loads libsel.so
+# from late/ along LD_LIBRARY_PATH=early:late loads another one installed in
+# early/ next time, with the variable unchanged. The tool chooses which object
+# the driver wrapper links.
+mkdir -p "$WORK/link-search/early" "$WORK/link-search/late" "$WORK/link-search/bin"
+make_link_project "$WORK/link-search" 1
+( cd "$WORK/link-search"
+  for v in 1 2; do
+    printf 'int helper(void) { return %s; }\n' "$v" > "helper$v.c"
+    gcc -c "helper$v.c" -o "helper$v.o"
+    printf 'const char *pick(void) { return "helper%s.o"; }\n' "$v" > "sel$v.c"
+    gcc -shared -fPIC "sel$v.c" -o "sel$v.so"
+  done
+  printf '#include <stdio.h>\nconst char *pick(void);\nint main(void) { puts(pick()); return 0; }\n' \
+    > picker.c
+  cp sel1.so late/libsel.so
+  gcc picker.c -o picker -Llate -lsel ) 2>/dev/null
+cat > "$WORK/link-search/bin/gcc" <<'SEARCHEOF'
+#!/bin/sh
+case " $* " in *" -o "*) obj=$(./picker) && exec /usr/bin/env PATH="$SEARCH_REAL_PATH" gcc "$@" "$obj" ;; esac
+exec /usr/bin/env PATH="$SEARCH_REAL_PATH" gcc "$@"
+SEARCHEOF
+chmod +x "$WORK/link-search/bin/gcc"
+link_search() {
+  ( cd "$WORK/link-search" && rm -f app && "$VCACHE" --zero-stats >/dev/null && \
+      SEARCH_REAL_PATH="$PATH" PATH="$WORK/link-search/bin:$PATH" \
+      LD_LIBRARY_PATH="$WORK/link-search/early:$WORK/link-search/late" \
+      "$VCACHE" gcc main.o -o app && printf '%s %s\n' "$(hits)" "$(./app)" ) 2>/dev/null
+}
+reset_cache
+link_search >/dev/null
+check "an unchanged LD_LIBRARY_PATH hits" "$(link_search)" "1 1"
+cp "$WORK/link-search/sel2.so" "$WORK/link-search/early/libsel.so"
+check "a library installed earlier in its search is not served the old link" \
+  "$(link_search)" "0 2"
+# And the PATH search of a program run by name: `pick-tool` found in late/
+# chooses the object; one installed in early/ is found first next time.
+mkdir -p "$WORK/link-search/path-early" "$WORK/link-search/path-late"
+printf '#include <stdio.h>\nint main(void) { puts("helper%s.o"); return 0; }\n' 1 \
+  > "$WORK/link-search/pick1.c"
+printf '#include <stdio.h>\nint main(void) { puts("helper%s.o"); return 0; }\n' 2 \
+  > "$WORK/link-search/pick2.c"
+printf '%s\n' '#include <unistd.h>' \
+  'int main(int argc, char **argv) { (void)argc; argv[0] = "pick-tool"; execvp("pick-tool", argv); return 127; }' \
+  > "$WORK/link-search/run-pick.c"
+( cd "$WORK/link-search" && gcc pick1.c -o path-late/pick-tool && gcc pick2.c -o pick2 && \
+    gcc run-pick.c -o run-pick ) 2>/dev/null
+cat > "$WORK/link-search/bin/gcc" <<'SEARCHEOF'
+#!/bin/sh
+case " $* " in *" -o "*) obj=$(./run-pick) && exec /usr/bin/env PATH="$SEARCH_REAL_PATH" gcc "$@" "$obj" ;; esac
+exec /usr/bin/env PATH="$SEARCH_REAL_PATH" gcc "$@"
+SEARCHEOF
+link_path_search() {
+  ( cd "$WORK/link-search" && rm -f app && "$VCACHE" --zero-stats >/dev/null && \
+      SEARCH_REAL_PATH="$PATH" \
+      PATH="$WORK/link-search/bin:$WORK/link-search/path-early:$WORK/link-search/path-late:$PATH" \
+      "$VCACHE" gcc main.o -o app && printf '%s %s\n' "$(hits)" "$(./app)" ) 2>/dev/null
+}
+reset_cache
+link_path_search >/dev/null
+check "an unchanged PATH hits" "$(link_path_search)" "1 1"
+cp "$WORK/link-search/pick2" "$WORK/link-search/path-early/pick-tool"
+check "a program installed earlier on PATH is not served the old link" \
+  "$(link_path_search)" "0 2"
+
+# Only a creation the kernel proves lets an input vanish: an O_PATH open
+# ignores O_CREAT and O_EXCL and creates nothing, and a name made again by
+# moving an input aside and back held the input when the link first read it.
+cat > "$WORK/link-race/opath.c" <<'OPATHEOF'
+#define _GNU_SOURCE
+#include <fcntl.h>
+#include <unistd.h>
+int main(int argc, char **argv) {
+  (void)argc;
+  int fd = open(argv[1], O_PATH | O_CREAT | O_EXCL, 0644);
+  if (fd >= 0) close(fd);
+  return 0;
+}
+OPATHEOF
+gcc "$WORK/link-race/opath.c" -o "$WORK/link-race/opath" 2>/dev/null
+reset_cache
+( cd "$WORK/link-race" && cp libhelper-1.a libhelper.a )
+link_race "./opath libhelper.a" "rm -f libhelper.a" -L. -lhelper >/dev/null
+( cd "$WORK/link-race" && cp libhelper-2.a libhelper.a )
+check "input race: an O_PATH open of an archive does not excuse its going" \
+  "$(link_race "" "" -L. -lhelper)" "miss 2"
+reset_cache
+( cd "$WORK/link-race" && cp libhelper-1.a libhelper.a )
+link_race "" "mv libhelper.a aside.a && mv aside.a libhelper.a && rm -f libhelper.a" \
+  -L. -lhelper >/dev/null
+( cd "$WORK/link-race" && cp libhelper-2.a libhelper.a )
+check "input race: an archive read, moved aside and back, and removed is not excused" \
+  "$(link_race "" "" -L. -lhelper)" "miss 2"
+
+# A directory found is a condition of the link: a tool that picks an object
+# by whether feature/ exists picks another once it is gone. A listing of a
+# directory says what was in it, which no record states, and a rename whose
+# outcome no record states (here RENAME_NOREPLACE onto an existing name) is
+# a fallback taken: neither link is stored.
+( cd "$WORK/link-race" && cp libhelper-1.a libhelper.a && rm -rf feature && mkdir feature )
+cat > "$WORK/link-race/bin/gcc" <<'RACEEOF'
+#!/bin/sh
+case " $* " in *" -o "*) link=1 ;; *) link= ;; esac
+[ -n "$link" ] && [ -n "$RACE_BEFORE" ] && sh -c "$RACE_BEFORE"
+if [ -n "$link" ] && [ -n "$RACE_FEATURE" ]; then
+  if [ -d feature ]; then set -- "$@" helper2.o; else set -- "$@" helper1.o; fi
+fi
+/usr/bin/env PATH="$RACE_REAL_PATH" gcc "$@"
+rc=$?
+[ -n "$link" ] && [ -n "$RACE_AFTER" ] && sh -c "$RACE_AFTER"
+exit $rc
+RACEEOF
+reset_cache
+RACE_FEATURE=1 link_race "" "" >/dev/null
+( cd "$WORK/link-race" && rmdir feature )
+check "a directory a link found is not served once it is gone" \
+  "$(RACE_FEATURE=1 link_race "" "")" "miss 1"
+mkdir -p "$WORK/link-race/plugins"
+reset_cache
+link_race "ls plugins >/dev/null" "" -L. -lhelper >/dev/null
+check "a link that listed a directory hits while it holds the same names" \
+  "$(link_race "ls plugins >/dev/null" "" -L. -lhelper)" "hit 1"
+: > "$WORK/link-race/plugins/new.so"
+check "and is not served once a name is added" \
+  "$(link_race "ls plugins >/dev/null" "" -L. -lhelper)" "miss 1"
+printf '%s\n' '#define _GNU_SOURCE' '#include <stdio.h>' \
+  'int main(int argc, char **argv) { (void)argc; return renameat2(-100, argv[1], -100, argv[2], 1) == 0; }' \
+  > "$WORK/link-race/noreplace.c"
+if gcc "$WORK/link-race/noreplace.c" -o "$WORK/link-race/noreplace" 2>/dev/null; then
+  ( cd "$WORK/link-race" && : > nr-from && : > nr-to )
+  reset_cache
+  link_race "./noreplace nr-from nr-to" "" -L. -lhelper >/dev/null
+  check "nor is one whose rename failed on an existing destination" \
+    "$(stat_of "untraceable access")" "1"
+fi
+
+# openat2's RESOLVE_IN_ROOT names a file inside the root it is given:
+# "/sys/settings" in a sysroot is the sysroot's file, not kernel state, and
+# the link is not stored whatever the path looks like.
+mkdir -p "$WORK/link-race/sysroot/sys"
+: > "$WORK/link-race/sysroot/sys/settings"
+cat > "$WORK/link-race/inroot.c" <<'INROOTEOF'
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <fcntl.h>
+#include <unistd.h>
+int main(void) {
+  struct { unsigned long long flags, mode, resolve; } how = {O_RDONLY, 0, 0x10};
+  int (*o2)(int, const char *, void *, size_t) = dlsym(RTLD_DEFAULT, "openat2");
+  int root = open("sysroot", O_RDONLY | O_DIRECTORY);
+  if (o2 == NULL || root < 0) return 2;
+  int fd = o2(root, "/sys/settings", &how, sizeof how);
+  if (fd >= 0) close(fd);
+  return fd >= 0 ? 0 : 3;
+}
+INROOTEOF
+if gcc "$WORK/link-race/inroot.c" -o "$WORK/link-race/inroot" -ldl 2>/dev/null && \
+    ( cd "$WORK/link-race" && ./inroot ); then
+  reset_cache
+  link_race "./inroot" "" -L. -lhelper >/dev/null
+  check "a link that resolved a path inside a root is not stored, though it names /sys" \
+    "$(stat_of "untraceable access")" "1"
+fi
+
+# Every process that wrote records must have written the handshake: a
+# launcher that drops VCACHE_TRACE_RECORDS leaves its children writing the
+# old kinds, which omit what the new ones state.
+reset_cache
+( cd "$WORK/link-race" && cp libhelper-1.a libhelper.a && rm -f app && \
+    RACE_REAL_PATH="$PATH" PATH="$WORK/link-race/bin:$PATH" \
+    "$VCACHE" env -u VCACHE_TRACE_RECORDS gcc main.o -L. -lhelper -o app ) >/dev/null 2>&1
+check "a link whose processes did not all write the handshake is not stored" \
+  "$(stat_of "untraceable access")" "1"
+
+# What a link writes to standard output a hit cannot replay.
+reset_cache
+( cd "$WORK/link-one" && "$VCACHE" --vcache-root="$PWD=proj" gcc -fuse-ld=bfd \
+    -Wl,--print-map helper.o main.o -o app-map-out ) >/dev/null 2>&1
+check "a link that wrote to standard output is not stored" \
+  "$(stat_of "link wrote stdout") $(disk_entries)" "1 0"
+
+# A hit restores the mode the link made, and the umask is in the key.
+reset_cache
+( umask 022 && cd "$WORK/link-one" && rm -f app-mask && \
+    "$VCACHE" --vcache-root="$PWD=proj" gcc helper.o main.o -o app-mask ) 2>/dev/null
+check "a link under another umask is not served the first one's output" \
+  "$( ( umask 077 && cd "$WORK/link-one" && rm -f app-mask && "$VCACHE" --zero-stats >/dev/null && \
+        "$VCACHE" --vcache-root="$PWD=proj" gcc helper.o main.o -o app-mask && \
+        printf '%s %s' "$(hits)" "$(stat -c %a app-mask)" ) 2>/dev/null)" "0 700"
+if command -v setfacl >/dev/null 2>&1 && mkdir -p "$WORK/link-one/acl" && \
+    setfacl -d -m u::rwx,g::r-x,o::--- "$WORK/link-one/acl" 2>/dev/null; then
+  reset_cache
+  ( cd "$WORK/link-one" && "$VCACHE" --vcache-root="$PWD=proj" gcc helper.o main.o \
+      -o acl/app ) 2>/dev/null
+  check "a link into a directory with a default ACL is not cached" \
+    "$(stat_of "output dir ACL")" "1"
+fi
+
+# A previous output that cannot be put back after a failed placement is kept
+# beside it and named in the log: it may be the only copy left.
+reset_cache
+( cd "$WORK/link-back" && rm -rf app app.map ) && link_back 2>/dev/null
+( cd "$WORK/link-back" && printf 'old binary\n' > app && rm -f app.map && \
+    mkdir -p app.map/occupied )
+VCACHE_TEST_LINK_RESTORE_FAILS=1 VCACHE_LOG="$WORK/link-back.log" FAIL_LINK=1 \
+  link_back >/dev/null 2>&1
+kept=$(find "$WORK/link-back" -maxdepth 1 -name '.vcache-prev-*' | head -1)
+check "a previous output that cannot be put back is kept and named" \
+  "$(tr -cd '[:print:]' < "${kept:-/dev/null}" | head -c 10) \
+$(grep -c "it is kept as .*${kept##*/}" "$WORK/link-back.log")" "old binary 1"
+rm -rf "$WORK/link-back/app.map"
+[[ -n $kept ]] && rm -f "$kept"
+
+# A verification counts as verified only for a link whose trace could be
+# stored: here a refused probe (U) in the verifying run.
+if [[ $(id -u) != 0 ]]; then
+  chmod 0 "$WORK/link-race/locked"
+  reset_cache
+  ( cd "$WORK/link-race" && cp libhelper-1.a libhelper.a )
+  link_race "" "" -L. -lhelper >/dev/null
+  VCACHE_LINK_VERIFY=1 link_race "./probe locked/x" "" -L. -lhelper >/dev/null
+  check "a verification whose trace is untraceable is not counted verified" \
+    "$(stat_of 'link verified')" "0"
+  chmod 0755 "$WORK/link-race/locked"
+fi
+
+# A symbol the next objects lack is looked up once: a later call must not
+# enter the loader again, from a signal handler or a fork child. The program
+# stands in for a libc without mkstemp by answering the tracer's lookup.
+cat > "$WORK/link-race/nomkstemp.c" <<'NOMKEOF'
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+static int lookups;
+static void *libc_handle;
+void *dlsym(void *handle, const char *name) {
+  static void *(*real)(void *, const char *);
+  if (libc_handle == NULL) libc_handle = dlopen("libc.so.6", RTLD_NOW | RTLD_NOLOAD);
+  if (real == NULL) real = (void *(*)(void *, const char *))dlvsym(libc_handle, "dlsym", "GLIBC_2.34");
+  if (real == NULL) real = (void *(*)(void *, const char *))dlvsym(libc_handle, "dlsym", "GLIBC_2.2.5");
+  if (strcmp(name, "mkstemp") == 0) { ++lookups; return NULL; }
+  return real(handle == RTLD_NEXT ? libc_handle : handle, name);
+}
+int main(void) {
+  char a[] = "/tmp/vcache-nomkstemp-XXXXXX", b[] = "/tmp/vcache-nomkstemp-XXXXXX";
+  int first = mkstemp(a), second = mkstemp(b);
+  printf("%d %d %d\n", lookups, first, second);
+  return 0;
+}
+NOMKEOF
+if gcc "$WORK/link-race/nomkstemp.c" -o "$WORK/link-race/nomkstemp" -ldl 2>/dev/null; then
+  check "a symbol the next objects lack is looked up once" \
+    "$(VCACHE_TRACE_LOG="$WORK/link-race/nomkstemp.trace" LD_PRELOAD="$TOP/bin/vcache-fstrace.so" \
+         "$WORK/link-race/nomkstemp")" "1 -1 -1"
+fi
+
 # The two guards that decide whether an entry is sound enough to store are
 # worth breaking on purpose. A guard that has never been seen to fire is
 # indistinguishable from one that cannot.
@@ -6856,6 +7165,16 @@ __attribute__((constructor)) static void stub(void) {
     /* What a tracer from before records were absolute writes for a process
        that may have changed directory. */
     const char *text = "P\t/bin/sh\nR\tmain.c\n";
+    int fd = open(log, O_WRONLY | O_CREAT | O_APPEND, 0600);
+    if (fd >= 0) { (void)!write(fd, text, strlen(text)); close(fd); }
+    return;
+  }
+  if (strcmp(mode, "refused") == 0) {
+    /* A front end that announced itself, with the handshake, and saw a probe
+       refused, but whose reads of the depfile's files are missing: the
+       depfile must not stand in for a trace that cannot state an outcome. */
+    const char *text = "H\t/usr/libexec/gcc/x/16/cc1\nP\t/usr/libexec/gcc/x/16/cc1\n"
+                       "U\t/nowhere/locked/x\n";
     int fd = open(log, O_WRONLY | O_CREAT | O_APPEND, 0600);
     if (fd >= 0) { (void)!write(fd, text, strlen(text)); close(fd); }
     return;
@@ -7861,6 +8180,12 @@ if [[ -f "$WORK/stub-tracer.so" ]]; then
   check "a trace with a relative record falls back to the depfile" \
     "$(grep -c 'the trace did not parse; recording from the depfile' "$l")" "1"
   check "which still records the state" "$(grep -c 'cxx manifest: stored 1 states' "$l")" "1"
+  reset_cache
+  l=$(mf_log trace-refused)
+  mf_traced "$l" VCACHE_RECACHE=1 STUB_MODE=refused VCACHE_TRACER="$WORK/stub-tracer.so"
+  check "a trace that saw a refused probe records nothing, not even from the depfile" \
+    "$(grep -c 'cxx manifest: stored 1 states' "$l" || true) \
+$(grep -c 'was reached in a way the tracer cannot record' "$l")" "0 1"
   reset_cache
   l=$(mf_log trace-nolog)
   mf_traced "$l" VCACHE_TRACER="$WORK/stub-tracer.so"

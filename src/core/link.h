@@ -26,6 +26,8 @@
 // 2270 ms link.
 #pragma once
 
+#include <sys/types.h>
+
 #include <optional>
 #include <string>
 #include <vector>
@@ -38,10 +40,16 @@
 namespace vcache::core {
 
 #ifdef __linux__
+// Whether `blob` stores exactly `outputs`, in their order: the -o output
+// first, then each other output in its command-line place.
 bool LinkOutputSetMatches(const storage::Blob& blob,
                           const std::vector<std::string>& outputs);
+// The mode of each of `blob`'s files, as the link made them; nullopt when the
+// entry does not say.
+std::optional<std::vector<mode_t>> LinkOutputModes(const storage::Blob& blob);
 // Unreadable expected outputs are an error, not evidence of unequal link bytes.
-std::optional<bool> LinkOutputsMatch(const std::vector<storage::BlobFile>& expected);
+std::optional<bool> LinkOutputsMatch(const std::vector<storage::BlobFile>& expected,
+                                     const std::vector<mode_t>& modes);
 #endif
 
 // Handles `argv` as a link. Returns the exit code to propagate.

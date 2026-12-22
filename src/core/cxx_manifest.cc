@@ -27,8 +27,10 @@ extern char** environ;
 namespace vcache::core {
 namespace {
 
-constexpr std::string_view kCxxManifestHeader = "vcache-cxxmanifest-2";
+constexpr std::string_view kCxxManifestHeader = "vcache-cxxmanifest-3";
 constexpr std::string_view kAbsentLinePrefix = "absent ";
+constexpr std::string_view kDirLinePrefix = "dir ";
+constexpr std::string_view kListingLinePrefix = "listing ";
 
 int64_t TimespecNs(const struct timespec& ts) {
   return static_cast<int64_t>(ts.tv_sec) * 1'000'000'000 + static_cast<int64_t>(ts.tv_nsec);
@@ -92,6 +94,16 @@ std::string RenderCxxManifest(const std::vector<CxxManifestState>& states) {
       out += path;
       out.push_back('\n');
     }
+    for (const std::string& path : state.dirs) {
+      out += kDirLinePrefix;
+      out += path;
+      out.push_back('\n');
+    }
+    for (const ManifestFile& listing : state.listings) {
+      out += kListingLinePrefix;
+      out += RenderManifestFile(listing);
+      out.push_back('\n');
+    }
   }
   return out;
 }
@@ -113,6 +125,18 @@ bool ParseCxxManifest(const std::string& text, std::vector<CxxManifestState>* st
       std::string path = line.substr(kAbsentLinePrefix.size());
       if (path.empty() || path.front() != '/') return false;
       states->back().absent.push_back(std::move(path));
+      continue;
+    }
+    if (util::StartsWith(line, kDirLinePrefix)) {
+      std::string path = line.substr(kDirLinePrefix.size());
+      if (path.empty() || path.front() != '/') return false;
+      states->back().dirs.push_back(std::move(path));
+      continue;
+    }
+    if (util::StartsWith(line, kListingLinePrefix)) {
+      ManifestFile listing;
+      if (!ParseManifestFile(line.substr(kListingLinePrefix.size()), &listing)) return false;
+      states->back().listings.push_back(std::move(listing));
       continue;
     }
     ManifestFile file;
@@ -419,6 +443,55 @@ std::vector<std::string> NormalAll(const std::vector<std::string>& paths) {
 
 // The filter with every path in it lexically normal, so that classifying a
 // trace normalises each traced path once.
+// Whether the kernel resolves every ".." of `spelled` as lexical
+// normalisation does: no directory before one is a symlink (or missing), so
+// the realpath of each prefix that a ".." follows is that prefix normalised.
+// Memoised per prefix in `resolved`.
+bool ParentsResolveLexically(const std::string& spelled, std::map<std::string, bool>* resolved) {
+  for (size_t at = spelled.find("/.."); at != std::string::npos;
+       at = spelled.find("/..", at + 1)) {
+    if (at + 3 != spelled.size() && spelled[at + 3] != '/') continue;
+    const std::string prefix = spelled.substr(0, at);
+    auto [it, inserted] = resolved->try_emplace(prefix, false);
+    if (inserted) {
+      const std::optional<std::string> real = util::RealPath(prefix.empty() ? "/" : prefix);
+      it->second = real && *real == LexicalNormal(prefix.empty() ? "/" : prefix);
+    }
+    if (!it->second) return false;
+  }
+  return true;
+}
+
+// The filter as the kernel resolves it, for the comparison that decides a
+// path is excluded: an entry whose ".." cannot be resolved lexically is left
+// out.
+CxxTraceFilter SpelledFilter(const CxxTraceFilter& filter, std::map<std::string, bool>* resolved) {
+  const auto one = [&](const std::string& path) {
+    const std::string plain = path.empty() ? path : WithoutDotSegments(path);
+    if (!HasParentComponent(plain)) return plain;
+    return ParentsResolveLexically(plain, resolved) ? LexicalNormal(plain) : std::string();
+  };
+  const auto spelled = [&](const std::vector<std::string>& paths) {
+    std::vector<std::string> out;
+    for (const std::string& path : paths) {
+      if (std::string resolved_path = one(path); !resolved_path.empty()) {
+        out.push_back(std::move(resolved_path));
+      }
+    }
+    return out;
+  };
+  CxxTraceFilter out = filter;
+  out.scratch_dir = one(filter.scratch_dir);
+  out.tracer = one(filter.tracer);
+  out.keyed_pchs = spelled(filter.keyed_pchs);
+  out.compiler_files = spelled(filter.compiler_files);
+  out.compiler_dirs = spelled(filter.compiler_dirs);
+  out.include_dirs = spelled(filter.include_dirs);
+  out.search_path_dirs = spelled(filter.search_path_dirs);
+  out.outputs = spelled(filter.outputs);
+  return out;
+}
+
 CxxTraceFilter NormalFilter(const CxxTraceFilter& filter) {
   CxxTraceFilter normal = filter;
   if (!filter.scratch_dir.empty()) normal.scratch_dir = LexicalNormal(filter.scratch_dir);
@@ -535,34 +608,36 @@ bool IsCxxTraceNoise(const std::string& path, const CxxTraceFilter& filter) {
 }
 
 CxxTraceInputs SelectCxxTraceInputs(const TraceRecords& records, const CxxTraceFilter& filter) {
+  std::map<std::string, bool> resolved;
   const CxxTraceFilter normal_filter = NormalFilter(filter);
+  const CxxTraceFilter spelled_filter = SpelledFilter(filter, &resolved);
   CxxTraceInputs selected;
   selected.untraceable = UntraceableAccess(records.unsupported);
-  // Noise and outputs are told by spelling. Only ".." reduction makes some
-  // paths noise or an output, and through a symlink such a path names another
-  // file: the kernel resolves "/sys/../sdk/x.h" to /sdk/x.h.
-  const auto ambiguous = [&](const std::string& path, const std::string& normal) {
-    const std::string spelled = WithoutDotSegments(path);
-    if (!HasParentComponent(spelled)) return false;
-    if (IsIgnoredPath(spelled) || IsIgnoredPath(normal)) return true;
-    return std::any_of(filter.outputs.begin(), filter.outputs.end(), [&](const auto& output) {
-      return LexicalNormal(output) == normal && WithoutDotSegments(output) != spelled;
-    });
-  };
-  const auto select = [&](const std::vector<std::string>& from, bool probe) {
+  selected.listed = SelectListings(records.listed, &selected.untraceable);
+  if (const std::string gap = TraceProtocolGap(records); !gap.empty()) selected.untraceable = gap;
+  // Noise and outputs are told apart lexically, ".." resolved, and a path so
+  // dropped must be dropped as the kernel resolves it too, on both sides:
+  // through a symlink "/sys/../sdk/x.h" is /sdk/x.h, and an output spelled
+  // "/p/alias/../out.dwo" is not /p/out.dwo.
+  enum class Spelling { kFile, kProbe, kDirectory };
+  const auto select = [&](const std::vector<std::string>& from, Spelling spelling) {
     std::vector<std::string> kept;
     for (const std::string& path : from) {
+      // A file read through "x/." is the directory naming itself; a probe of
+      // "x/." asks whether x is a directory, and a directory found so is x.
+      if (spelling == Spelling::kFile && util::EndsWith(path, "/.")) continue;
       const std::string normal = LexicalNormal(path);
-      if (ambiguous(path, normal)) {
-        if (selected.untraceable.empty()) {
-          selected.untraceable = path + " is noise or an output only through \"..\"";
-        }
+      const std::string spelled = WithoutDotSegments(path);
+      if (!IsNoiseUnderNormalFilter(spelled, normal, normal_filter)) {
+        kept.push_back(spelling == Spelling::kProbe ? ProbeSpelling(path) : spelled);
         continue;
       }
-      // A probe of "x/." asks whether x is a directory; it is no self-reference.
-      if (!IsNoiseUnderNormalFilter(probe ? WithoutDotSegments(path) : path, normal,
-                                    normal_filter)) {
-        kept.push_back(probe ? ProbeSpelling(path) : WithoutDotSegments(path));
+      if (!HasParentComponent(spelled) || ParentsResolveLexically(spelled, &resolved)) {
+        const std::string as_resolved = HasParentComponent(spelled) ? normal : spelled;
+        if (IsNoiseUnderNormalFilter(as_resolved, as_resolved, spelled_filter)) continue;
+      }
+      if (selected.untraceable.empty()) {
+        selected.untraceable = path + " is noise or an output only through \"..\"";
       }
     }
     return Sorted(std::move(kept));
@@ -573,14 +648,29 @@ CxxTraceInputs SelectCxxTraceInputs(const TraceRecords& records, const CxxTraceF
     for (const std::string& path : from) out.push_back(WithoutDotSegments(path));
     return Sorted(std::move(out));
   };
-  selected.reads = select(records.reads, false);
-  selected.all_reads = spelled(records.reads);
-  selected.created = spelled(records.created);
+  std::vector<std::string> reads = records.reads;
+  reads.insert(reads.end(), records.fresh_reads.begin(), records.fresh_reads.end());
+  selected.reads = select(reads, Spelling::kFile);
+  selected.all_reads = spelled(reads);
+  selected.vanishable = VanishablePaths(records);
   const std::vector<std::string> dirs = spelled(records.dirs);
+  // A directory found where a header was looked for; an include directory
+  // itself, or the self-reference "x/." the search makes of one, is the
+  // search's own business.
+  std::vector<std::string> include_dirs;
+  for (const std::string& dir : filter.include_dirs) {
+    include_dirs.push_back(WithoutDotSegments(dir));
+  }
+  std::sort(include_dirs.begin(), include_dirs.end());
+  for (std::string& dir : select(records.dirs, Spelling::kDirectory)) {
+    if (!std::binary_search(include_dirs.begin(), include_dirs.end(), dir)) {
+      selected.dirs.push_back(std::move(dir));
+    }
+  }
   // Probed and then found is a read: gcc probes the name of its own
   // intermediate before creating it, and a header can be created mid-compile.
   // Compared as spelled: through a symlinked directory, a/../b and b differ.
-  for (std::string& path : select(records.absent, true)) {
+  for (std::string& path : select(records.absent, Spelling::kProbe)) {
     if (std::binary_search(selected.reads.begin(), selected.reads.end(), path) ||
         std::binary_search(dirs.begin(), dirs.end(), path)) {
       continue;
@@ -670,7 +760,10 @@ void AddCxxTraceInputs(const CxxTraceInputs& trace, const RootMap& roots, const 
     if (!listed.insert(path).second) continue;
     struct stat st;
     if (::stat(path.c_str(), &st) != 0) {
-      if (std::binary_search(trace.created.begin(), trace.created.end(), path)) continue;
+      if ((errno == ENOENT || errno == ENOTDIR) &&
+          std::binary_search(trace.vanishable.begin(), trace.vanishable.end(), path)) {
+        continue;
+      }
       return decline(path + " was read by the compile and is gone");
     }
     if (!S_ISREG(st.st_mode)) return decline(path + " is not a regular file");
@@ -712,6 +805,22 @@ void AddCxxTraceInputs(const CxxTraceInputs& trace, const RootMap& roots, const 
     recorded->absent.push_back(roots.Canonicalize(highest));
   }
   recorded->absent = Sorted(std::move(recorded->absent));
+  for (const std::string& dir : trace.dirs) recorded->dirs.push_back(roots.Canonicalize(dir));
+  recorded->dirs = Sorted(std::move(recorded->dirs));
+  for (const std::string& dir : trace.listed) {
+    const std::optional<std::string> names = ListingDigest(dir);
+    if (!names) return decline(dir + " was listed and cannot be listed now");
+    recorded->listings.emplace_back(roots.Canonicalize(dir), *names);
+  }
+}
+
+std::optional<std::string> FindChangedListing(const std::vector<ManifestFile>& listings,
+                                              const RootMap& roots) {
+  for (const auto& [canonical, digest] : listings) {
+    const std::string local = roots.Localize(canonical);
+    if (ListingDigest(local) != digest) return local + " holds other names now";
+  }
+  return std::nullopt;
 }
 
 std::vector<std::pair<std::string, std::string>> DriverEnvironment() {

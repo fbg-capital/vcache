@@ -920,18 +920,52 @@ for counters, read-only/recache behavior and the cost of this opt-in mode.
   records.** A process started with `VCACHE_TRACE_RECORDS=2`, as vcache starts
   each compile and link it traces, records an `ENOENT` or `ENOTDIR` failure as
   an absence (`M`, spelled `x/` when the call takes only a directory), a
-  directory a call found as `D`, a file the call created as `C`, and any other
-  failure (`EACCES`, `ELOOP`, `ENXIO`), or an `openat2` with a `RESOLVE_` flag,
-  as `U`. A `U` that is not ignored state (`/dev/tty` with no terminal) keeps
-  the link or the C/C++ state from being stored: the outcome cannot be checked
-  on a hit, and a fallback the tool took after a refusal could be served once
-  the preferred path works. Taking the simpler of the two sound answers, a
-  refusal is declined rather than recorded and reproduced. Without the
-  variable the tracer writes only `R`, `M` for `ENOENT`, `P`, `L`, `W` and a
-  listed directory's `D`, as before: a reader refuses a trace holding a kind
-  it does not know (`ReadTraceRecords`, and sunbird's test audit), so those
-  readers ask for the new kinds when they understand them. The vocabulary is
-  read from each process's environment at load, as the log name is.
+  directory a call found as `D` (which must stay a directory: a link manifest's
+  `D` line, a C/C++ state's `dir` line for one found where a header was looked
+  for), a listed directory as `E`, a file the call created as `C` -- only what
+  the kernel proves: `O_EXCL` (tried first for a plain `O_CREAT`), the mkstemp
+  family, `fopen` `x`, a rename onto nothing (tried first as
+  `RENAME_NOREPLACE`) -- and a read of a file changed since the run began
+  (`VCACHE_TRACE_START`, the coarse realtime clock the kernel stamps files
+  with) as `N` instead of `R`. A path gone after the run is excused only if it
+  was created and never read as an `R`. Any other failure (`EACCES`, `ELOOP`,
+  `ENXIO`, a rename onto an existing name), a directory renamed, an exchange
+  or whiteout is a `U`; an `openat2` with a `RESOLVE_` flag is a `Q`. Each
+  process writes `H` beside its `P`, and each searches as the loader and
+  execvp did: the name of every object it loaded in every other directory of
+  the loader's search (glibc's `RTLD_DI_SERINFO` over every loaded object, and
+  `/etc/ld.so.cache`), and for a program run by a name without a slash every
+  earlier `PATH` entry, each an `S` when absent, an `L` when another file is
+  there, a `U` when it cannot run; a `glibc-hwcaps` directory there is a `U`. An
+  object loaded after the constructor is announced at the next record, at its
+  `dlclose`, or at exit. A `U`, or an `E`, that is not ignored state (`/dev/tty`
+  with no terminal, a listing of `/proc/self/fd`), any `Q`, and a `P` without
+  its `H` keep the link or the C/C++ state from being stored: the outcome
+  cannot be checked on a hit, and a fallback the tool took after a refusal
+  could be served once the preferred path works. Taking the simpler of the two
+  sound answers, a refusal is declined rather than recorded and reproduced.
+  Without the variable the tracer writes only `R`, `M` for `ENOENT`, `P`, `L`,
+  `W` and a listed directory's `D`, as before: a reader refuses a trace
+  holding a kind it does not know (`ReadTraceRecords`, and sunbird's test
+  audit), so those readers ask for the new kinds when they understand them.
+  The vocabulary is read from each process's environment at load, as the log
+  name is.
+- **A process that records nothing cannot be told from one that never ran.**
+  The handshake shows a process that wrote the old kinds (it dropped
+  `VCACHE_TRACE_RECORDS`, or an older tracer was chosen through
+  `VCACHE_TRACER`); a static program, or one that drops `LD_PRELOAD`, writes no
+  record at all and is invisible, for a link as for a compile. So are opens and
+  listings glibc makes inside itself without crossing the PLT (`scandir`,
+  `glob`, `nftw` list through its own `opendir`), a `dlopen` that found nothing,
+  the search for a program run with an `argv[0]` other than the name it was
+  found by, and the search that found a script, whose process is its
+  interpreter.
+- **Permission to execute is checked for the tools that ran, not for every
+  spelling that reached them.** A traced tool must still be executable on a
+  hit. A script that lost its execute bit while its interpreter keeps it, a
+  private ELF interpreter, or a tool symlink retargeted to another file the
+  entry also validates can turn a link that would now fail into a hit; none
+  can change the bytes a hit returns.
 - **Inputs must not change while a link runs.** A link is stored only if its
   named inputs hash as they did for the key, and its traced inputs are there
   and unchanged since the link started, by their mtime and ctime. What that
@@ -940,10 +974,12 @@ for counters, read-only/recache behavior and the cost of this opt-in mode.
   replaced by an older one through a rename or a hard link, and a filesystem
   whose timestamps lag or are rounded below the link's start (NFS, FUSE
   attribute caching, a clock stepped back). Each can store an entry whose
-  inputs are not the ones the link read. The tree's own process deleting an
-  input it read and creating a file at that path afterwards is the same case:
-  the creation excuses the absence. Closing these would mean identifying what
-  the linker opened rather than what the path names afterwards.
+  inputs are not the ones the link read. A file changed during the run and
+  read afterwards is an `N`, which lets a path the run created and then lost be
+  excused; an input another process rewrote during the run, read, and then
+  deleted, is the same case. Ordering between processes is not recorded: the
+  `N` rule stands in for it. Closing these would mean identifying what the
+  linker opened rather than what the path names afterwards.
 - **Objective-C/C++** are parsed and treated as cacheable but are untested here,
   since no such toolchain was available.
 - **Precompiled headers** are covered by the integration tests for clang

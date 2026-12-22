@@ -69,6 +69,13 @@ LinkArgs ParseLink(const std::vector<std::string>& raw_argv) {
     r.inputs.push_back(path);
     r.key_tokens.push_back({path, true});
   };
+  // `flag` is the option that names the output, in any of its spellings.
+  const auto add_output = [&r](const std::string& flag, const std::string& path) {
+    const bool depfile = flag.find("dependency-file") != std::string::npos;
+    r.extra_outputs.push_back(path);
+    r.extra_output_roles.push_back(depfile ? "dependency-file" : "map");
+    if (depfile) r.dependency_outputs.push_back(path);
+  };
 
   for (size_t i = 1; i < r.argv.size(); ++i) {
     const std::string& a = r.argv[i];
@@ -97,8 +104,7 @@ LinkArgs ParseLink(const std::vector<std::string>& raw_argv) {
     // silently never appeared -- the same trap the compile path guards against.
     if ((a == "-Map" || a == "--Map" || a == "--dependency-file") &&
         i + 1 < r.argv.size()) {
-      r.extra_outputs.push_back(r.argv[++i]);
-      if (a == "--dependency-file") r.dependency_outputs.push_back(r.extra_outputs.back());
+      add_output(a, r.argv[++i]);
       add_key(a);
       continue;
     }
@@ -106,26 +112,19 @@ LinkArgs ParseLink(const std::vector<std::string>& raw_argv) {
         util::StartsWith(a, "--dependency-file=") ||
         util::StartsWith(a, "-Wl,-Map=") ||
         util::StartsWith(a, "-Wl,--Map=")) {
-      r.extra_outputs.push_back(a.substr(a.find('=') + 1));
-      if (util::StartsWith(a, "--dependency-file=")) {
-        r.dependency_outputs.push_back(r.extra_outputs.back());
-      }
+      add_output(a, a.substr(a.find('=') + 1));
       add_key(a);
       continue;
     }
     if (util::StartsWith(a, "-Wl,--dependency-file=")) {
-      r.extra_outputs.push_back(a.substr(a.find('=') + 1));
-      r.dependency_outputs.push_back(r.extra_outputs.back());
+      add_output(a, a.substr(a.find('=') + 1));
       add_key(a);
       continue;
     }
     if (util::StartsWith(a, "-Wl,-Map,") ||
         util::StartsWith(a, "-Wl,--Map,") ||
         util::StartsWith(a, "-Wl,--dependency-file,")) {
-      r.extra_outputs.push_back(a.substr(a.find(',', 4) + 1));
-      if (util::StartsWith(a, "-Wl,--dependency-file,")) {
-        r.dependency_outputs.push_back(r.extra_outputs.back());
-      }
+      add_output(a, a.substr(a.find(',', 4) + 1));
       add_key(a);
       continue;
     }
@@ -154,20 +153,14 @@ LinkArgs ParseLink(const std::vector<std::string>& raw_argv) {
           continue;
         }
         add_key(r.argv[++i]);
-        r.extra_outputs.push_back(r.argv[++i]);
-        if (forwarded == "--dependency-file") {
-          r.dependency_outputs.push_back(r.extra_outputs.back());
-        }
+        add_output(forwarded, r.argv[++i]);
         add_key(r.extra_outputs.back());
         continue;
       }
       if (util::StartsWith(forwarded, "-Map=") ||
           util::StartsWith(forwarded, "--Map=") ||
           util::StartsWith(forwarded, "--dependency-file=")) {
-        r.extra_outputs.push_back(forwarded.substr(forwarded.find('=') + 1));
-        if (util::StartsWith(forwarded, "--dependency-file=")) {
-          r.dependency_outputs.push_back(r.extra_outputs.back());
-        }
+        add_output(forwarded, forwarded.substr(forwarded.find('=') + 1));
       }
       continue;
     }

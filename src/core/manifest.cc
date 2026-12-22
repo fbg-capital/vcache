@@ -45,6 +45,18 @@ std::optional<std::string> FindAppearedPath(const std::vector<std::string>& abse
   return std::nullopt;
 }
 
+std::optional<std::string> FindMissingDirectory(const std::vector<std::string>& dirs,
+                                                const RootMap& roots) {
+  for (const std::string& canonical_path : dirs) {
+    const std::string local = roots.Localize(canonical_path);
+    struct stat st;
+    if (::stat(local.c_str(), &st) != 0 || !S_ISDIR(st.st_mode)) {
+      return local + " is no longer a directory";
+    }
+  }
+  return std::nullopt;
+}
+
 std::string RenderManifestFile(const ManifestFile& file) {
   std::string out = file.second;
   out.push_back(' ');

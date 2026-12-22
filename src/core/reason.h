@@ -70,6 +70,8 @@ enum class Reason : uint8_t {
   kLinkInputMissing,
   kUntraceableAccess,
   kToolNotExecutable,
+  kOutputDirDefaultAcl,
+  kLinkWroteStdout,
   // rustc command lines.
   kNoOutDir,
   kExplicitOutput,
@@ -133,6 +135,8 @@ inline constexpr ReasonInfo kReasons[] = {
     {Reason::kLinkInputMissing, Outcome::kUncacheable, "link input missing"},
     {Reason::kUntraceableAccess, Outcome::kUncacheable, "untraceable access"},
     {Reason::kToolNotExecutable, Outcome::kUncacheable, "tool not executable"},
+    {Reason::kOutputDirDefaultAcl, Outcome::kUncacheable, "output dir ACL"},
+    {Reason::kLinkWroteStdout, Outcome::kUncacheable, "link wrote stdout"},
     {Reason::kNoOutDir, Outcome::kUncacheable, "no --out-dir"},
     {Reason::kExplicitOutput, Outcome::kUncacheable, "explicit -o"},
     {Reason::kNoEmit, Outcome::kUncacheable, "no --emit"},

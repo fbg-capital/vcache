@@ -47,6 +47,11 @@ std::optional<std::string> FindStaleManifestFile(const std::vector<ManifestFile>
 std::optional<std::string> FindAppearedPath(const std::vector<std::string>& absent_paths,
                                             const RootMap& roots);
 
+// The first of `dirs` (canonical) that is no longer a directory, saying so,
+// or nullopt.
+std::optional<std::string> FindMissingDirectory(const std::vector<std::string>& dirs,
+                                                const RootMap& roots);
+
 // "<hex digest> <canonical path>". The digest comes first so a path containing
 // spaces still parses by taking the rest of the line.
 std::string RenderManifestFile(const ManifestFile& file);

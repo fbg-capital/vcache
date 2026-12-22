@@ -39,11 +39,17 @@ struct CxxManifestState {
   // Canonical paths the compile probed and did not find. A header created at
   // one would shadow a recorded file, or answer a __has_include differently.
   std::vector<std::string> absent;
+  // Canonical paths it looked for a header at and found a directory, which
+  // the search passed over: a header there would be found instead.
+  std::vector<std::string> dirs;
+  // Directories a process listed (canonical) and the ListingDigest of what
+  // was in each: clang's driver lists GCC's install to choose its headers.
+  std::vector<ManifestFile> listings;
 };
 
 // The identity of a C/C++ state: what it recorded, not its result key.
 inline auto CxxManifestRecordedInputs(const CxxManifestState& state) {
-  return std::tie(state.files, state.absent);
+  return std::tie(state.files, state.absent, state.dirs, state.listings);
 }
 
 // MergeManifestStates for C/C++ states, which are told apart by what they
@@ -138,6 +144,9 @@ struct RecordedInputs {
   // Canonical, sorted; only a traced compile, or one that listed them,
   // records any.
   std::vector<std::string> absent;
+  // Canonical, sorted; only a traced compile records any.
+  std::vector<std::string> dirs;
+  std::vector<ManifestFile> listings;
   // Local paths of the files whose bytes use __has_include or
   // __has_include_next, when the caller asked for them.
   std::vector<std::string> probing_files;
@@ -210,9 +219,14 @@ struct CxxTraceInputs {
   // Every path any traced process read, noise included: the evidence that the
   // process which preprocessed was traced at all.
   std::vector<std::string> all_reads;
-  // Every path a traced process created. A file read and gone afterwards was
-  // the compiler's own intermediate only if it is here.
-  std::vector<std::string> created;
+  // The paths a file read may be gone from afterwards: the compiler's own
+  // intermediates (VanishablePaths).
+  std::vector<std::string> vanishable;
+  // Directories found where something was looked for, not the include
+  // directories themselves. Spelled as `reads`, sorted.
+  std::vector<std::string> dirs;
+  // Directories listed (SelectListings).
+  std::vector<std::string> listed;
   // Why the trace cannot be trusted to name what was read, or empty: an access
   // the tracer could not record, or a path that is noise or an output only
   // once ".." is resolved, which through a symlink may name another file.
@@ -221,7 +235,10 @@ struct CxxTraceInputs {
 
 // The files a traced compile read and the paths it found absent, with the
 // noise dropped. Executables and the shared objects they loaded are the
-// compiler's own, and a file only written is an output, so none is a read.
+// compiler's own, and a file only written is an output, so none is a read. A
+// path that is noise or an output only once ".." is resolved lexically, on
+// either side of the comparison, and not as the kernel resolves it, makes the
+// trace untraceable: through a symlink the two spellings name different files.
 CxxTraceInputs SelectCxxTraceInputs(const TraceRecords& records, const CxxTraceFilter& filter);
 
 // The first of `files` (canonical) that no traced process read, as a local
@@ -252,16 +269,22 @@ std::optional<std::string> FindUnprobedIncludeDir(const std::vector<std::string>
                                                   const TraceRecords& records);
 
 // Adds to `recorded` every file of `trace` it does not list yet, by digest,
-// and every absent path, as the highest of its ancestors that does not exist
-// either, stopping at `cwd` and at every root. Declines, emptying `recorded`,
-// when the trace is untraceable, or such a file is gone (unless the trace
-// created it: the compiler's own intermediate), is not a regular file (the
+// every directory, and every absent path, as the highest of its ancestors that
+// does not exist either, stopping at `cwd` and at every root. Declines,
+// emptying `recorded`, when the trace is untraceable, or such a file is gone
+// (unless it is vanishable, and gone: the compiler's own intermediate), is not
+// a regular file (the
 // tracer records a directory it found as one, never as a read), or changed at
 // or after `started_ns`. Unlike a depfile's headers these files were not
 // preprocessed, so a time macro in one changes nothing.
 void AddCxxTraceInputs(const CxxTraceInputs& trace, const RootMap& roots, const std::string& cwd,
                        int64_t started_ns, const std::string& memo_dir,
                        RecordedInputs* recorded);
+
+// The first of `listings` (canonical, ListingDigest) whose directory holds
+// other names now, saying so, or nullopt.
+std::optional<std::string> FindChangedListing(const std::vector<ManifestFile>& listings,
+                                              const RootMap& roots);
 
 // What a compiler's `-fabsent-deps=FILE` list says: the devtools gcc and clang
 // patch writes every path the preprocessor looked for and did not find, one
